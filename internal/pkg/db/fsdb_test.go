@@ -175,14 +175,14 @@ func TestGetCoincidentTags(t *testing.T) {
 		t.Errorf("Expected 11 tags to match but got %d", len(coincident))
 	}
 	for _, tag := range coincident {
-		if strings.Index(tag.Text, "a2") != 0 {
+		if !strings.HasPrefix(tag.Text, "a2") {
 			t.Errorf("Expected tag text to start with a2 but found %s", tag.Text)
 		}
 	}
 }
 
-// Verifies we can find tag by name
-func TestFindTag(t *testing.T) {
+// Verifies we can find a tag by name
+func TestGetTag(t *testing.T) {
 	db := getDb(t)
 	defer db.Close()
 	tags, err := createTags(db, "a", 3)
@@ -191,7 +191,7 @@ func TestFindTag(t *testing.T) {
 	}
 
 	for _, tag := range tags {
-		foundTag, err := FindTag(db, tag.Text)
+		foundTag, err := GetTag(db, tag.Text)
 		if err != nil {
 			t.Errorf("Could not lookup tag with name %s: %s", tag.Text, err)
 		}
@@ -201,7 +201,7 @@ func TestFindTag(t *testing.T) {
 	}
 
 	// make sure a lookup doesn't return error for not found
-	fakeTag, err := FindTag(db, "junk")
+	fakeTag, err := GetTag(db, "junk")
 	if err != nil {
 		t.Errorf("Find should not return error for not found, but got %s", err)
 	}
@@ -211,7 +211,7 @@ func TestFindTag(t *testing.T) {
 }
 
 // Validates we can save file metadata and associate it with tags on save.
-func TestCreateFileInPath(t *testing.T) {
+func TestEnsureFileInPath(t *testing.T) {
 	// first create a path
 	db := getDb(t)
 	defer db.Close()
@@ -221,7 +221,7 @@ func TestCreateFileInPath(t *testing.T) {
 	}
 	name := "myname"
 	path := "mypath"
-	createdFile, err := CreateFileInPath(db, name, path, tags[:2])
+	createdFile, err := EnsureFileInPath(db, name, path, tags[:2])
 	if err != nil {
 		t.Errorf("Could not create file %s", err)
 	}
@@ -232,7 +232,7 @@ func TestCreateFileInPath(t *testing.T) {
 	foundFiles, err := GetFilesWithTags(db, tags[:2], "")
 	if err != nil {
 		t.Errorf("Could not find file after save: %s", err)
-	} else if foundFiles == nil || len(foundFiles) != 1 {
+	} else if len(foundFiles) != 1 {
 		t.Errorf("Found %d files when 1 was expected", len(foundFiles))
 	} else if foundFiles[0].Id != createdFile.Id {
 		t.Errorf("Id of found file does not match id from save. Expected %d but got %d",
@@ -505,6 +505,133 @@ func TestCountFilesWithTag(t *testing.T) {
 	}
 }
 
+// Verifies that tags are listed in ascending name order.
+func TestGetAllTagsOrder(t *testing.T) {
+	db := getDb(t)
+	defer db.Close()
+	for _, name := range []string{"zebra", "apple", "mango"} {
+		if _, err := AddTag(db, name, nil); err != nil {
+			t.Fatalf("Could not add tag %s: %s", name, err)
+		}
+	}
+	tags, err := GetAllTags(db)
+	if err != nil {
+		t.Fatalf("Could not list tags: %s", err)
+	}
+	want := []string{"apple", "mango", "zebra"}
+	if len(tags) != len(want) {
+		t.Fatalf("Expected %d tags but found %d", len(want), len(tags))
+	}
+	for i, name := range want {
+		if tags[i].Text != name {
+			t.Errorf("Expected tag %d to be %s but found %s", i, name, tags[i].Text)
+		}
+	}
+}
+
+// Verifies that a failed create leaves no partial file record behind.
+func TestEnsureFileInPathRollback(t *testing.T) {
+	db := getDb(t)
+	defer db.Close()
+	tags, err := createTags(db, "a", 1)
+	if err != nil {
+		t.Fatalf("Could not create tags: %s", err)
+	}
+	// Inject a failure after the file record has been created: a trigger
+	// aborts the insert of a bogus tag id. The file record created earlier
+	// in the same transaction must be rolled back.
+	_, err = db.Exec(`CREATE TRIGGER fail_tag BEFORE INSERT ON file_tags
+		WHEN NEW.tid = -999 BEGIN SELECT RAISE(ABORT, 'injected failure'); END`)
+	if err != nil {
+		t.Fatalf("Could not install trigger: %s", err)
+	}
+	fakeTag := metadata.TagInfo{Id: -999, Text: "bogus"}
+	_, err = EnsureFileInPath(db, "name", "path", []metadata.TagInfo{tags[0], fakeTag})
+	if err == nil {
+		t.Fatal("Expected an error when tagging fails mid-transaction")
+	}
+	found, err := FindFileByAbsPath(db, "name", "path")
+	if err != nil {
+		t.Fatalf("Could not look up file: %s", err)
+	}
+	if found.Id != metadata.UnknownFile.Id {
+		t.Errorf("Expected no file record after rollback but found id %d", found.Id)
+	}
+}
+
+// Verifies that ensuring the same file in the same path twice returns the
+// same record instead of creating a duplicate. This is what makes
+// concurrent scans of overlapping directories safe.
+func TestEnsureFileInPathIdempotent(t *testing.T) {
+	db := getDb(t)
+	defer db.Close()
+	tags, err := createTags(db, "a", 2)
+	if err != nil {
+		t.Fatalf("Could not create tags: %s", err)
+	}
+	first, err := EnsureFileInPath(db, "name", "path", tags)
+	if err != nil {
+		t.Fatalf("Could not create file: %s", err)
+	}
+	second, err := EnsureFileInPath(db, "name", "path", tags)
+	if err != nil {
+		t.Fatalf("Could not re-ensure file: %s", err)
+	}
+	if first.Id != second.Id {
+		t.Errorf("Expected the same file id %d but got %d", first.Id, second.Id)
+	}
+	var fileCount, tagCount int
+	if err := db.QueryRow("SELECT count(*) FROM file_md WHERE name = 'name' AND path = 'path'").Scan(&fileCount); err != nil {
+		t.Fatalf("Could not count file records: %s", err)
+	}
+	if fileCount != 1 {
+		t.Errorf("Expected 1 file record but found %d", fileCount)
+	}
+	if err := db.QueryRow("SELECT count(*) FROM file_tags WHERE fid = ?", first.Id).Scan(&tagCount); err != nil {
+		t.Fatalf("Could not count file tags: %s", err)
+	}
+	if tagCount != len(tags) {
+		t.Errorf("Expected %d tag associations but found %d", len(tags), tagCount)
+	}
+}
+
+// Verifies that wildcard name filters escape literal % and _ characters.
+func TestGetFilesWithTagsWildcardEscaping(t *testing.T) {
+	db := getDb(t)
+	defer db.Close()
+	tags, err := createTags(db, "a", 1)
+	if err != nil {
+		t.Fatalf("Could not create tags: %s", err)
+	}
+	for _, name := range []string{"a%b", "axb", "a_b", "acb"} {
+		if _, err := EnsureFileInPath(db, name, "path", tags); err != nil {
+			t.Fatalf("Could not create file %s: %s", name, err)
+		}
+	}
+	conditions := []struct {
+		name          string
+		expectedCount int
+	}{
+		// '*' is a wildcard; '%' and '_' are literal.
+		{"a*b", 4},  // a, anything, b
+		{"a%*b", 1}, // literal '%' then anything then 'b'... only a%b has the '%'
+		{"a_b", 1},
+		{"a%b", 1},
+		{"a?b", 0}, // '?' is not a wildcard
+		{"*", 4},
+	}
+	for _, condition := range conditions {
+		files, err := GetFilesWithTags(db, tags, condition.name)
+		if err != nil {
+			t.Fatalf("Could not list files: %s", err)
+		}
+		if len(files) != condition.expectedCount {
+			t.Errorf("Filter %q: expected %d files but found %d",
+				condition.name, condition.expectedCount, len(files))
+		}
+	}
+}
+
 // Helper to create count files tagged with tagCount tags
 func createFilesAndTags(db *sql.DB, baseName string, path string, fileCount int, tagCount int) ([]metadata.TagInfo, []metadata.FileInfo, error) {
 	tags, err := createTags(db, "a", 3)
@@ -513,7 +640,7 @@ func createFilesAndTags(db *sql.DB, baseName string, path string, fileCount int,
 	}
 	files := make([]metadata.FileInfo, fileCount)
 	for i := 0; i < fileCount; i++ {
-		files[i], err = CreateFileInPath(db, fmt.Sprintf("%s%d", baseName, i), path, tags[:tagCount])
+		files[i], err = EnsureFileInPath(db, fmt.Sprintf("%s%d", baseName, i), path, tags[:tagCount])
 		if err != nil {
 			return nil, nil, err
 		}
@@ -560,7 +687,7 @@ func getDb(t *testing.T) *sql.DB {
 	// need shared cache to allow different connections to use same in-memory db
 	db, err := Open("file::memory:?cache=shared")
 	if err != nil {
-		t.Errorf("Could not open database")
+		t.Fatalf("Could not open database: %v", err)
 	}
 	return db
 }

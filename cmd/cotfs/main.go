@@ -3,11 +3,12 @@ package main
 import (
 	"flag"
 	"fmt"
-	"github.com/cfagiani/cotfs/internal/app/cotfs"
-	"github.com/cfagiani/cotfs/internal/pkg/storage"
 	"log"
 	"os"
 	"path/filepath"
+
+	"github.com/cfagiani/cotfs/internal/app/cotfs"
+	"github.com/cfagiani/cotfs/internal/pkg/storage"
 )
 
 var progName = filepath.Base(os.Args[0])

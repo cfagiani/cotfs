@@ -2,13 +2,12 @@ package indexer
 
 import (
 	"database/sql"
-	"fmt"
-	"github.com/cfagiani/cotfs/internal/pkg/db"
-	"github.com/cfagiani/cotfs/internal/pkg/metadata"
-	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/cfagiani/cotfs/internal/pkg/db"
+	"github.com/cfagiani/cotfs/internal/pkg/metadata"
 )
 
 // Verifies we can index a local directory correctly.
@@ -17,10 +16,13 @@ func TestIndexLocalDirectory(t *testing.T) {
 	defer database.Close()
 
 	// load the tags we'll use
-	tagCache := initTagCache(database, map[string][]string{
+	tagCache, err := initTagCache(database, map[string][]string{
 		".txt": {"text"},
 	})
-	err := indexLocalDirectory(database, getTestDataDirectory(), tagCache)
+	if err != nil {
+		t.Fatalf("Could not initialize tag cache: %v", err)
+	}
+	err = indexLocalDirectory(database, getTestDataDirectory(), tagCache)
 	if err != nil {
 		t.Errorf("Could not index %s is that the right directory? %v", getTestDataDirectory(), err)
 	}
@@ -33,7 +35,10 @@ func TestIndexLocalDirectory(t *testing.T) {
 		{tagCache[defaultTag][0], []string{"four.md"}},
 	}
 	for _, condition := range conditions {
-		files, _ := db.GetFilesWithTags(database, []metadata.TagInfo{condition.tag}, "")
+		files, err := db.GetFilesWithTags(database, []metadata.TagInfo{condition.tag}, "")
+		if err != nil {
+			t.Fatalf("Could not list files tagged with %s: %v", condition.tag.Text, err)
+		}
 		if len(files) != len(condition.expectedFiles) {
 			t.Errorf("Expected %d files to be tagged with %s but found %d",
 				len(condition.expectedFiles), condition.tag.Text, len(files))
@@ -94,7 +99,10 @@ func TestInitTagCache(t *testing.T) {
 		"two":   {"a", "b"},
 		"three": {"d", "e", "f"},
 	}
-	cachedTags := initTagCache(database, tagsToMap)
+	cachedTags, err := initTagCache(database, tagsToMap)
+	if err != nil {
+		t.Fatalf("Could not initialize tag cache: %v", err)
+	}
 	// now ensure we got what we expected
 	for key, val := range tagsToMap {
 		if len(val) != len(cachedTags[key]) {
@@ -116,6 +124,15 @@ func TestInitTagCache(t *testing.T) {
 	if cachedTags["one"][0].Id != cachedTags["two"][0].Id {
 		t.Errorf("Expected tag %s to have same id but they were different", cachedTags["one"][0].Text)
 	}
+	// Regression: building the cache must not create associations involving
+	// the zero tag id (from tags that have not been resolved yet).
+	var zeroCount int
+	if err := database.QueryRow("SELECT count(*) FROM tag_assoc WHERE t1 = 0 OR t2 = 0").Scan(&zeroCount); err != nil {
+		t.Fatalf("Could not query tag_assoc: %v", err)
+	}
+	if zeroCount != 0 {
+		t.Errorf("Expected no associations with tag id 0 but found %d", zeroCount)
+	}
 }
 
 // Helper to get a reference to an in-memory database. Callers should close the db when done.
@@ -123,7 +140,7 @@ func getDb(t *testing.T) *sql.DB {
 	// need shared cache to allow different connections to use same in-memory db
 	database, err := db.Open("file::memory:?cache=shared")
 	if err != nil {
-		t.Errorf("Could not open database")
+		t.Fatalf("Could not open database: %v", err)
 	}
 	return database
 }
@@ -132,7 +149,5 @@ func getDb(t *testing.T) *sql.DB {
 // we use relative .. paths to traverse to the data/indexer directory
 func getTestDataDirectory() string {
 	_, thisFilename, _, _ := runtime.Caller(0)
-	testDir := filepath.Dir(thisFilename)
-	return filepath.Clean(fmt.Sprintf("%s%c..%c..%c..%ctest%cdata%cindexer", testDir, os.PathSeparator,
-		os.PathSeparator, os.PathSeparator, os.PathSeparator, os.PathSeparator, os.PathSeparator))
+	return filepath.Clean(filepath.Join(filepath.Dir(thisFilename), "..", "..", "..", "test", "data", "indexer"))
 }

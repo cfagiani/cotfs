@@ -1,12 +1,17 @@
+// Package db provides access to the cotfs metadata database, which stores
+// the tags associated with files and the co-occurrence relationships between
+// tags.
 package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
-	"github.com/cfagiani/cotfs/internal/pkg/metadata"
-	_ "github.com/mattn/go-sqlite3"
-	"log"
 	"strings"
+
+	"github.com/cfagiani/cotfs/internal/pkg/metadata"
+
+	_ "github.com/mattn/go-sqlite3"
 )
 
 var ddl = []string{
@@ -14,452 +19,375 @@ var ddl = []string{
 	"CREATE TABLE IF NOT EXISTS file_md(id INTEGER PRIMARY KEY, name text, path text);",
 	"CREATE TABLE IF NOT EXISTS file_tags(fid INTEGER, tid INTEGER, PRIMARY KEY (fid,tid));",
 	"CREATE TABLE IF NOT EXISTS tag_assoc(t1 INTEGER, t2 INTEGER, PRIMARY KEY (t1,t2));",
-	"CREATE UNIQUE INDEX IF NOT EXISTS tag_idx ON tag(txt);"}
+	"CREATE UNIQUE INDEX IF NOT EXISTS tag_idx ON tag(txt);",
+}
 
-//Opens the database and creates the schema if it is not present.
+// Open opens the metadata database at the given path, creating the schema if
+// it is not already present.
 func Open(filename string) (*sql.DB, error) {
 	db, err := sql.Open("sqlite3", filename)
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
-	for i := 0; i < len(ddl); i++ {
-		_, err = db.Exec(ddl[i])
-		if err != nil {
-			log.Printf("%q: %s\n", err, ddl[i])
-			return nil, err
+	// SQLite handles concurrent writers poorly. Serializing all access
+	// through a single connection avoids SQLITE_BUSY errors within this
+	// process; the busy timeout covers other processes sharing the file.
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("PRAGMA busy_timeout = 5000"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("setting busy timeout: %w", err)
+	}
+	for _, statement := range ddl {
+		if _, err := db.Exec(statement); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("applying %q: %w", statement, err)
 		}
 	}
 	return db, nil
 }
 
-//Lists all tags in the database.
+// GetAllTags lists all tags in the database, ordered by name.
 func GetAllTags(db *sql.DB) ([]metadata.TagInfo, error) {
-	rows, err := db.Query("select id, txt from tag order by txt DESC")
+	rows, err := db.Query("SELECT id, txt FROM tag ORDER BY txt ASC")
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var results []metadata.TagInfo
 	for rows.Next() {
-		var tag = metadata.TagInfo{}
-		err = rows.Scan(&tag.Id, &tag.Text)
-		if err != nil {
+		var tag metadata.TagInfo
+		if err := rows.Scan(&tag.Id, &tag.Text); err != nil {
 			return nil, err
 		}
 		results = append(results, tag)
 	}
-	return results, nil
+	return results, rows.Err()
 }
 
-// Removes the assoc record between the two tags
-func UnassociateTag(db *sql.DB, tagOne metadata.TagInfo, tagTwo metadata.TagInfo) error {
-	_, err := db.Exec("DELETE FROM tag_assoc where t1 = ? and t2 = ?", min(tagOne.Id, tagTwo.Id), max(tagOne.Id, tagTwo.Id))
+// UnassociateTag removes the association record between two tags.
+func UnassociateTag(db *sql.DB, tagOne, tagTwo metadata.TagInfo) error {
+	_, err := db.Exec("DELETE FROM tag_assoc WHERE t1 = ? AND t2 = ?",
+		min(tagOne.Id, tagTwo.Id), max(tagOne.Id, tagTwo.Id))
 	return err
 }
 
-// Deletes a tag from the tag and tag_assoc table
+// DeleteTag removes a tag and all of its associations.
 func DeleteTag(db *sql.DB, tag metadata.TagInfo) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
-	_, err = db.Exec("DELETE FROM TAG_ASSOC WHERE t1 = ? or t2 = ?", tag.Id, tag.Id)
-	if err != nil {
-		_ = tx.Rollback()
+	defer tx.Rollback() // no-op once the commit below succeeds
+	if _, err := tx.Exec("DELETE FROM tag_assoc WHERE t1 = ? OR t2 = ?", tag.Id, tag.Id); err != nil {
 		return err
 	}
-	_, err = db.Exec("DELETE FROM TAG WHERE id = ?", tag.Id)
+	if _, err := tx.Exec("DELETE FROM tag WHERE id = ?", tag.Id); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
-// Adds a tag to the database and updates the co-occurrence table.
-// If the tag already exists, only the co-occurrence table will be updated.
-// Returns id of tag
+// AddTag adds a tag to the database and associates it with every tag in
+// tagContext. If the tag already exists, only the associations are updated.
+// The tag's ID is returned.
 func AddTag(db *sql.DB, newTag string, tagContext []metadata.TagInfo) (metadata.TagInfo, error) {
-	existingTag, err := FindTag(db, newTag)
-	if err != nil {
-		return metadata.UnknownTag, err
-	}
 	tx, err := db.Begin()
-
 	if err != nil {
-		_ = tx.Rollback()
 		return metadata.UnknownTag, err
-
 	}
-	if existingTag.Id < 0 {
-		//tag does not exist, need to insert
-		res, err := db.Exec("INSERT INTO tag (txt) VALUES(?)", newTag)
+	defer tx.Rollback() // no-op once the commit below succeeds
+	// Inserting with OR IGNORE makes this safe even if another process adds
+	// the same tag concurrently; the SELECT below returns the tag's ID either
+	// way.
+	if _, err := tx.Exec("INSERT OR IGNORE INTO tag (txt) VALUES (?)", newTag); err != nil {
+		return metadata.UnknownTag, err
+	}
+	var tag metadata.TagInfo
+	if err := tx.QueryRow("SELECT id, txt FROM tag WHERE txt = ?", newTag).Scan(&tag.Id, &tag.Text); err != nil {
+		return metadata.UnknownTag, err
+	}
+	// Update the co-occurrence table. We enforce t1 < t2 and ignore conflicts
+	// so we don't have to check for existing rows first.
+	for _, other := range tagContext {
+		_, err := tx.Exec("INSERT OR IGNORE INTO tag_assoc VALUES (?, ?)",
+			min(other.Id, tag.Id), max(other.Id, tag.Id))
 		if err != nil {
-			_ = tx.Rollback()
 			return metadata.UnknownTag, err
 		}
-		newId, err := res.LastInsertId()
-		if err != nil {
-			_ = tx.Rollback()
-			return metadata.UnknownTag, err
-		}
-		existingTag = metadata.TagInfo{Id: newId, Text: newTag}
 	}
-	//now update co-incidence table
-	//we enforce that t1 < t2 and ignore conflicts so we don't have to do checking on rows
-	if tagContext != nil {
-		for _, tag := range tagContext {
-			_, err = db.Exec("INSERT OR IGNORE INTO tag_assoc VALUES (?,?)",
-				min(tag.Id, existingTag.Id), max(tag.Id, existingTag.Id))
-			if err != nil {
-				_ = tx.Rollback()
-				return existingTag, err
-			}
-		}
+	if err := tx.Commit(); err != nil {
+		return metadata.UnknownTag, err
 	}
-	err = tx.Commit()
-	if err != nil {
-		return existingTag, err
-	}
-	return existingTag, nil
+	return tag, nil
 }
 
-// Gets the id of a tag by name. If no tag exists, returns metadata.UnknownTag
-func FindTag(db *sql.DB, tag string) (metadata.TagInfo, error) {
-	query := "select id, txt from tag where tag.txt = ?"
-	stmt, err := db.Prepare(query)
-	if err != nil {
-		return metadata.UnknownTag, err
-	}
-	defer stmt.Close()
-	rows, err := stmt.Query(tag)
-	if err != nil {
-		return metadata.UnknownTag, err
-	}
-	defer rows.Close()
-	if rows.Next() {
-		info := metadata.TagInfo{}
-		err := rows.Scan(&info.Id, &info.Text)
-		if err != nil {
-			return metadata.UnknownTag, err
-		} else {
-			return info, nil
-		}
-	} else {
-		return metadata.UnknownTag, nil
-	}
-}
-
-// Returns tag record for tagOne if it is co-incident with tagTwo.
-func GetCoincidentTag(db *sql.DB, tagOne string, tagTwo string) (metadata.TagInfo, error) {
-	query := "select id, txt from tag where tag.txt = ? and tag.id in " +
-		" (select ta.t1 from tag_assoc ta, tag tt where tt.txt = ? and tt.id = ta.t2 " +
-		" UNION select ta.t2 from tag_assoc ta, tag tt where tt.txt = ? and tt.id = ta.t1 )"
-	stmt, err := db.Prepare(query)
-	if err != nil {
-		return metadata.UnknownTag, err
-	}
-	defer stmt.Close()
-	rows, err := stmt.Query(tagOne, tagTwo, tagTwo)
-	if err != nil {
-		return metadata.UnknownTag, err
-	}
-	defer rows.Close()
-	if rows.Next() {
-		var tagInfo = metadata.TagInfo{}
-		err = rows.Scan(&tagInfo.Id, &tagInfo.Text)
-		if err != nil {
-			return metadata.UnknownTag, err
-		}
-		return tagInfo, nil
-	} else {
-		return metadata.UnknownTag, nil
-	}
-}
-
-// Looks up a single tag in the database by name (text)
+// GetTag looks up a tag by name, returning metadata.UnknownTag if no such
+// tag exists.
 func GetTag(db *sql.DB, name string) (metadata.TagInfo, error) {
-	stmt, err := db.Prepare("select id, txt from tag where txt = ?")
+	var info metadata.TagInfo
+	err := db.QueryRow("SELECT id, txt FROM tag WHERE txt = ?", name).Scan(&info.Id, &info.Text)
+	if errors.Is(err, sql.ErrNoRows) {
+		return metadata.UnknownTag, nil
+	}
 	if err != nil {
 		return metadata.UnknownTag, err
 	}
-	defer stmt.Close()
-	rows, err := stmt.Query(name)
-	if err != nil {
-		return metadata.UnknownTag, err
-	}
-	defer rows.Close()
-	if rows.Next() {
-		var tag = metadata.TagInfo{}
-		err = rows.Scan(&tag.Id, &tag.Text)
-		if err != nil {
-			return metadata.UnknownTag, err
-		}
-		return tag, nil
-	}
-	return metadata.UnknownTag, nil
-
+	return info, nil
 }
 
-// Lists all the tags that co-occur with ALL the tags passed in, optionally filtered by name
+// GetCoincidentTag returns the tag record for tagOne if it co-occurs with
+// tagTwo, or metadata.UnknownTag otherwise.
+func GetCoincidentTag(db *sql.DB, tagOne, tagTwo string) (metadata.TagInfo, error) {
+	query := `SELECT id, txt FROM tag WHERE txt = ? AND id IN (
+		SELECT ta.t1 FROM tag_assoc ta, tag tt WHERE tt.txt = ? AND tt.id = ta.t2
+		UNION
+		SELECT ta.t2 FROM tag_assoc ta, tag tt WHERE tt.txt = ? AND tt.id = ta.t1)`
+	var info metadata.TagInfo
+	err := db.QueryRow(query, tagOne, tagTwo, tagTwo).Scan(&info.Id, &info.Text)
+	if errors.Is(err, sql.ErrNoRows) {
+		return metadata.UnknownTag, nil
+	}
+	if err != nil {
+		return metadata.UnknownTag, err
+	}
+	return info, nil
+}
+
+// GetCoincidentTags lists all tags that co-occur with ALL of the given tags,
+// optionally filtered by name. The name may contain '*' wildcard characters.
+// If no tags are given, all tags are returned.
 func GetCoincidentTags(db *sql.DB, tags []metadata.TagInfo, name string) ([]metadata.TagInfo, error) {
-	if tags == nil || len(tags) == 0 {
+	if len(tags) == 0 {
 		return GetAllTags(db)
 	}
-	// need this because of the way go handles variadic parameters with the empty interface
-	paramSize := len(tags) * 2
-	if len(name) > 0 {
-		paramSize++
-	}
-	var params = make([]interface{}, paramSize)
-	j := 0
-	query := "SELECT DISTINCT ot.Id, ot.txt FROM tag ot WHERE ot.id in ("
-	for i := 0; i < len(tags); i++ {
+	var query strings.Builder
+	query.WriteString("SELECT DISTINCT ot.id, ot.txt FROM tag ot WHERE ot.id IN (")
+	params := make([]any, 0, len(tags)*2+1)
+	for i, tag := range tags {
 		if i > 0 {
-			query += " INTERSECT "
+			query.WriteString(" INTERSECT ")
 		}
-		query += " select * from ( select ta.t1 from tag_assoc ta, tag t where t.id = ta.t2 and t.txt = ? UNION select ta.t2 from tag_assoc ta, tag t where t.id = ta.t1 and t.txt = ? )"
-		params[j] = tags[i].Text
-		j += 1
-		params[j] = tags[i].Text
-		j += 1
+		query.WriteString("SELECT ta.t1 FROM tag_assoc ta, tag t WHERE t.id = ta.t2 AND t.txt = ?" +
+			" UNION " +
+			"SELECT ta.t2 FROM tag_assoc ta, tag t WHERE t.id = ta.t1 AND t.txt = ?")
+		params = append(params, tag.Text, tag.Text)
 	}
-	query += ") "
-	if len(name) > 0 {
-		operator := " = "
-		if strings.Index(name, "*") >= 0 {
-			operator = " LIKE "
-		}
-		params[paramSize-1] = strings.Replace(name, "*", "%", -1)
-		query += fmt.Sprintf(" AND ot.txt %s ?", operator)
+	query.WriteString(")")
+	if name != "" {
+		fmt.Fprintf(&query, " AND ot.txt %s", nameClause(name))
+		params = append(params, likeParam(name))
 	}
-	query += " ORDER BY ot.txt ASC"
+	query.WriteString(" ORDER BY ot.txt ASC")
 
-	stmt, err := db.Prepare(query)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	rows, err := stmt.Query(params...)
+	rows, err := db.Query(query.String(), params...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var results []metadata.TagInfo
 	for rows.Next() {
-		var info = metadata.TagInfo{}
-		err = rows.Scan(&info.Id, &info.Text)
-		if err != nil {
+		var info metadata.TagInfo
+		if err := rows.Scan(&info.Id, &info.Text); err != nil {
 			return nil, err
 		}
 		results = append(results, info)
 	}
-	return results, nil
+	return results, rows.Err()
 }
 
-// Applies all the tags passed in to a file, if they don't already exist
+// TagFile applies all of the given tags to a file, ignoring tags the file
+// already has.
 func TagFile(db *sql.DB, fileId int64, tags []metadata.TagInfo) error {
-	if tags == nil || len(tags) == 0 {
+	if len(tags) == 0 {
 		return nil
 	}
 	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
+	defer tx.Rollback() // no-op once the commit below succeeds
 	for _, tag := range tags {
-		_, err = db.Exec("INSERT OR IGNORE INTO file_tags VALUES(?,?)", fileId, tag.Id)
-		if err != nil {
-			_ = tx.Rollback()
+		if _, err := tx.Exec("INSERT OR IGNORE INTO file_tags VALUES (?, ?)", fileId, tag.Id); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-// Removes a tag from a file identified by file id
+// UntagFile removes a tag from a file identified by file id.
+//
+// TODO: should we remove the file record if it has no more tags?
 func UntagFile(db *sql.DB, fileId int64, tagId int64) error {
 	_, err := db.Exec("DELETE FROM file_tags WHERE fid = ? AND tid = ?", fileId, tagId)
-	// TODO: should we remove the File record if it has no more tags?
 	return err
 }
 
-// Removes the tag corresponding to the last entry in the path passed in from all files in that path.
+// UntagFiles removes the last tag in the given path from every file that has
+// all of the tags in the path.
 func UntagFiles(db *sql.DB, path []metadata.TagInfo) error {
 	files, err := GetFilesWithTags(db, path, "")
 	if err != nil {
 		return err
 	}
-	if files != nil && len(files) > 0 {
-		tx, err := db.Begin()
-		if err != nil {
-			_ = tx.Rollback()
+	if len(files) == 0 {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // no-op once the commit below succeeds
+	tagId := path[len(path)-1].Id
+	for _, file := range files {
+		if _, err := tx.Exec("DELETE FROM file_tags WHERE fid = ? AND tid = ?", file.Id, tagId); err != nil {
 			return err
-
 		}
-		for _, file := range files {
-			_, err := db.Exec("DELETE FROM FILE_TAGS WHERE FID = ? AND TID = ?", file.Id, path[len(path)-1].Id)
-			if err != nil {
-				_ = tx.Rollback()
-				return err
-			}
-		}
-		return tx.Commit()
 	}
-	return nil
+	return tx.Commit()
 }
 
-// Looks up a file using the name and absolute path in the underlying filesystem (not the tag path). Returns UnknownFile
-// if not found.
-func FindFileByAbsPath(db *sql.DB, name string, absPath string) (metadata.FileInfo, error) {
-	stmt, err := db.Prepare("SELECT id, name, path FROM file_md WHERE name = ? AND path = ?")
+// FindFileByAbsPath looks up a file by its name and absolute path in the
+// underlying filesystem (not its tag path), returning metadata.UnknownFile
+// if no such file is known.
+func FindFileByAbsPath(db *sql.DB, name, absPath string) (metadata.FileInfo, error) {
+	var info metadata.FileInfo
+	err := db.QueryRow("SELECT id, name, path FROM file_md WHERE name = ? AND path = ?", name, absPath).
+		Scan(&info.Id, &info.Name, &info.Path)
+	if errors.Is(err, sql.ErrNoRows) {
+		return metadata.UnknownFile, nil
+	}
 	if err != nil {
 		return metadata.UnknownFile, err
 	}
-	defer stmt.Close()
-	rows, err := stmt.Query(name, absPath)
-	if err != nil {
-		return metadata.UnknownFile, err
-	}
-	defer rows.Close()
-	if rows.Next() {
-		info := metadata.FileInfo{}
-		err = rows.Scan(&info.Id, &info.Name, &info.Path)
-		if err != nil {
-			return metadata.UnknownFile, err
-		}
-		return info, nil
-	}
-	return metadata.UnknownFile, nil
+	return info, nil
 }
 
-// Creates a file record using the name and absolute path passed in and tags it with all the tags in the tagPath array.
-func CreateFileInPath(db *sql.DB, name string, absPath string, tagPath []metadata.TagInfo) (metadata.FileInfo, error) {
+// EnsureFileInPath creates a file record for the given name and absolute
+// path if one does not already exist, makes sure the record has all of the
+// given tags, and returns the record (new or existing). The existence check,
+// the insert, and the tagging all happen within a single transaction, so
+// concurrent callers can never create duplicate records for the same path.
+func EnsureFileInPath(db *sql.DB, name, absPath string, tagPath []metadata.TagInfo) (metadata.FileInfo, error) {
 	tx, err := db.Begin()
 	if err != nil {
 		return metadata.UnknownFile, err
 	}
-	res, err := db.Exec("INSERT INTO file_md (NAME, PATH) VALUES (?, ?)", name, absPath)
-	if err != nil {
-		_ = tx.Rollback()
+	defer tx.Rollback() // no-op once the commit below succeeds
+	// Insert only if the record is missing. Checking and inserting in the
+	// same statement (and transaction) makes this atomic; two concurrent
+	// callers for the same path result in exactly one record.
+	if _, err := tx.Exec(
+		"INSERT INTO file_md (name, path) "+
+			"SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM file_md WHERE name = ? AND path = ?)",
+		name, absPath, name, absPath); err != nil {
 		return metadata.UnknownFile, err
 	}
-	newId, err := res.LastInsertId()
+	var info metadata.FileInfo
+	err = tx.QueryRow("SELECT id, name, path FROM file_md WHERE name = ? AND path = ?", name, absPath).
+		Scan(&info.Id, &info.Name, &info.Path)
 	if err != nil {
-		_ = tx.Rollback()
 		return metadata.UnknownFile, err
 	}
-	fileInfo := metadata.FileInfo{Id: newId, Path: absPath, Name: name}
-	// now tag it
 	for _, tag := range tagPath {
-		_, err := db.Exec("INSERT INTO FILE_TAGS (fid, tid) VALUES (?,?)", newId, tag.Id)
-		if err != nil {
-			_ = tx.Rollback()
+		// OR IGNORE keeps this idempotent: a concurrent caller that tagged
+		// the record first is not an error.
+		if _, err := tx.Exec("INSERT OR IGNORE INTO file_tags (fid, tid) VALUES (?, ?)", info.Id, tag.Id); err != nil {
 			return metadata.UnknownFile, err
 		}
 	}
-	return fileInfo, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return metadata.UnknownFile, err
+	}
+	return info, nil
 }
 
-// Gets files tagged with only the tag specified.
+// GetFileCountWithSingleTag counts the files that are tagged with only the
+// given tag.
 func GetFileCountWithSingleTag(db *sql.DB, tag metadata.TagInfo) (int, error) {
-	stmt, err := db.Prepare("select count(*) from (select 1 from file_tags where fid in (select fid from file_tags where tid = ?) group by fid having count(*)  = 1)")
-	if err != nil {
-		return -1, err
+	query := `SELECT count(*) FROM (
+		SELECT 1 FROM file_tags WHERE fid IN (SELECT fid FROM file_tags WHERE tid = ?)
+		GROUP BY fid HAVING count(*) = 1)`
+	var count int
+	if err := db.QueryRow(query, tag.Id).Scan(&count); err != nil {
+		return 0, err
 	}
-	defer stmt.Close()
-	rows, err := stmt.Query(tag.Id)
-	if err != nil {
-		return -1, err
-	}
-	defer rows.Close()
-	if rows.Next() {
-		var cnt int
-		err = rows.Scan(&cnt)
-		return cnt, nil
-	}
-	return 0, nil
+	return count, nil
 }
 
-// Counts number of files tagged with the tag passed in.
+// CountFilesWithTag counts the files tagged with the given tag.
 func CountFilesWithTag(db *sql.DB, tag metadata.TagInfo) (int, error) {
-	stmt, err := db.Prepare("SELECT count(*) FROM file_tags WHERE tid = ?")
-	if err != nil {
-		return -1, err
+	var count int
+	if err := db.QueryRow("SELECT count(*) FROM file_tags WHERE tid = ?", tag.Id).Scan(&count); err != nil {
+		return 0, err
 	}
-	defer stmt.Close()
-	rows, err := stmt.Query(tag.Id)
-	if err != nil {
-		return -1, err
-	}
-	defer rows.Close()
-	if rows.Next() {
-		var count int
-		err = rows.Scan(&count)
-		if err != nil {
-			return -1, err
-		}
-		return count, nil
-	} else {
-		return 0, nil
-	}
+	return count, nil
 }
 
-// Lists the files that have ALL the tags passed in, optionally filtered by name (if name has a length of > 0)
-// Name can also contain 0 or more wildcards characters (*).
+// GetFilesWithTags lists the files that have ALL of the given tags,
+// optionally filtered by name. The name may contain '*' wildcard characters.
 func GetFilesWithTags(db *sql.DB, tags []metadata.TagInfo, name string) ([]metadata.FileInfo, error) {
-	//need this because of the way go handles variadic parameters with the empty interface
-	paramLength := len(tags)
-	if len(name) > 0 {
-		paramLength += 1
+	if len(tags) == 0 {
+		// No tags means the filesystem root, which never contains files.
+		return nil, nil
 	}
-	var params = make([]interface{}, paramLength)
-	query := "SELECT f.id, f.name, f.path from file_md f where EXISTS "
-	for i := 0; i < len(tags); i++ {
+	var query strings.Builder
+	query.WriteString("SELECT f.id, f.name, f.path FROM file_md f WHERE")
+	params := make([]any, 0, len(tags)+1)
+	for i, tag := range tags {
 		if i > 0 {
-			query += " AND EXISTS "
+			query.WriteString(" AND")
 		}
-		query += "(SELECT 1 FROM file_tags ft, tag t WHERE ft.tid = t.id and fid = f.id AND t.txt = ?)"
-		params[i] = tags[i].Text
+		query.WriteString(" EXISTS (SELECT 1 FROM file_tags ft, tag t WHERE ft.tid = t.id AND ft.fid = f.id AND t.txt = ?)")
+		params = append(params, tag.Text)
 	}
-	if len(name) > 0 {
-		operator := " = "
-		if strings.Index(name, "*") >= 0 {
-			operator = " LIKE "
-		}
-		params[len(tags)] = strings.Replace(name, "*", "%", -1)
-		query += fmt.Sprintf(" AND f.name %s ?", operator)
+	if name != "" {
+		fmt.Fprintf(&query, " AND f.name %s", nameClause(name))
+		params = append(params, likeParam(name))
 	}
 
-	stmt, err := db.Prepare(query)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	rows, err := stmt.Query(params...)
+	rows, err := db.Query(query.String(), params...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var results []metadata.FileInfo
 	for rows.Next() {
-		info := metadata.FileInfo{}
-		err = rows.Scan(&info.Id, &info.Name, &info.Path)
-		if err != nil {
+		var info metadata.FileInfo
+		if err := rows.Scan(&info.Id, &info.Name, &info.Path); err != nil {
 			return nil, err
 		}
 		results = append(results, info)
 	}
-	return results, nil
+	return results, rows.Err()
 }
 
-func min(a int64, b int64) int64 {
-	if a <= b {
-		return a
-	} else {
-		return b
+// nameClause returns the SQL comparison to use for a name filter. Names
+// containing '*' are treated as wildcards; all other names match literally.
+func nameClause(name string) string {
+	if strings.Contains(name, "*") {
+		return "LIKE ? ESCAPE '\\'"
 	}
+	return "= ?"
 }
 
-func max(a int64, b int64) int64 {
-	if a >= b {
-		return a
-	} else {
-		return b
+// likeParam converts a name filter into a query parameter. Wildcard '*'
+// characters become SQL wildcards; literal '%' and '_' characters are
+// escaped so they only match themselves.
+func likeParam(name string) string {
+	if !strings.Contains(name, "*") {
+		return name
 	}
+	var b strings.Builder
+	for _, r := range name {
+		switch r {
+		case '*':
+			b.WriteByte('%')
+		case '%', '_':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }

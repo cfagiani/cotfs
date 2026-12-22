@@ -1,6 +1,6 @@
-.PHONY: test clean format deps build install all
+.PHONY: all build install test vet format clean tidy
 
-all: clean deps build install
+all: clean tidy build install
 
 build:
 	go build ./...
@@ -9,14 +9,18 @@ install:
 	go install ./...
 
 test:
-	go test -cover  ./...
+	go test -race -cover ./...
+
+vet:
+	go vet ./...
 
 format:
-	gofmt -w ./
+	gofmt -s -w .
 
 clean:
 	go clean ./...
+	rm -rf bin/
 
-deps:
-	go get bazil.org/fuse
-	go get github.com/mattn/go-sqlite3
+tidy:
+	go mod tidy
+	go mod download

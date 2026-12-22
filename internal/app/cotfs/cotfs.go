@@ -1,79 +1,113 @@
+// Package cotfs implements a FUSE filesystem that organizes files by tags.
+// Tags are presented as directories; a file appears in every directory whose
+// tag path is a subset of the file's tags.
 package cotfs
 
 import (
-	"bazil.org/fuse"
-	"bazil.org/fuse/fs"
 	"context"
 	"database/sql"
-	"fmt"
-	"github.com/cfagiani/cotfs/internal/pkg/db"
-	"github.com/cfagiani/cotfs/internal/pkg/metadata"
-	"github.com/cfagiani/cotfs/internal/pkg/storage"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
+
+	"github.com/hanwen/go-fuse/v3/fs"
+	"github.com/hanwen/go-fuse/v3/fuse"
+
+	"github.com/cfagiani/cotfs/internal/pkg/db"
+	"github.com/cfagiani/cotfs/internal/pkg/metadata"
+	"github.com/cfagiani/cotfs/internal/pkg/storage"
 )
 
-// Mounts the filesystem at the path specified and opens a connection to the metadata database
-func Mount(metadataPath string, mountPoint string, storage storage.FileStorage) error {
-	database, err := db.Open(metadataPath)
+// errNotEmpty is returned when removing a directory would leave files
+// untagged.
+var errNotEmpty = syscall.ENOTEMPTY
 
+// Compile-time checks that our node types implement the interfaces the FUSE
+// server requires.
+var (
+	_ fs.InodeEmbedder  = (*Dir)(nil)
+	_ fs.InodeEmbedder  = (*File)(nil)
+	_ fs.NodeGetattrer  = (*Dir)(nil)
+	_ fs.NodeGetattrer  = (*File)(nil)
+	_ fs.NodeLookuper   = (*Dir)(nil)
+	_ fs.NodeReaddirer  = (*Dir)(nil)
+	_ fs.NodeMkdirer    = (*Dir)(nil)
+	_ fs.NodeSymlinker  = (*Dir)(nil)
+	_ fs.NodeLinker     = (*Dir)(nil)
+	_ fs.NodeUnlinker   = (*Dir)(nil)
+	_ fs.NodeRmdirer    = (*Dir)(nil)
+	_ fs.NodeOpener     = (*File)(nil)
+	_ fs.NodeReadlinker = (*File)(nil)
+	_ fs.FileReader     = (*FileHandle)(nil)
+	_ fs.FileReleaser   = (*FileHandle)(nil)
+)
+
+// Mount mounts the filesystem at the given mount point, storing its metadata
+// in the database at metadataPath. It blocks until the filesystem is
+// unmounted.
+func Mount(metadataPath, mountPoint string, storageSystem storage.FileStorage) error {
+	database, err := db.Open(metadataPath)
 	if err != nil {
 		return err
 	}
 	defer database.Close()
 
-	// try un-mounting just in case we're already mounted
-	fuse.Unmount(mountPoint)
-	c, err := fuse.Mount(mountPoint,
-		fuse.FSName("cotfs"),
-		fuse.Subtype("cotfs"),
-		fuse.LocalVolume(), //this only impacts Finder on MacOS
-		fuse.VolumeName("Media Filesystem"),
-	)
+	// Best-effort unmount in case we're already mounted; the error is
+	// irrelevant if the mount point is not currently in use.
+	if m, err := fuse.NewMount(mountPoint); err == nil {
+		_ = m.Unmount()
+	}
+
+	// No entry or attribute timeouts are configured: cotfs presents database
+	// state that can change at any time, and macFUSE has no cache
+	// invalidation, so entries and attributes are revalidated against the
+	// database on every access.
+	options := &fs.Options{
+		MountOptions: fuse.MountOptions{
+			FsName: "cotfs",
+			Name:   "cotfs",
+			// "local" makes macOS treat the volume as a local disk, and
+			// "volname" names it in Finder. Both are macFUSE mount options.
+			Options: []string{"local", "volname=Media Filesystem"},
+		},
+		RootStableAttr: &fs.StableAttr{Ino: fuse.FUSE_ROOT_ID},
+	}
+
+	root := newRootDir(database, mountPoint, storageSystem)
+	server, err := fs.Mount(mountPoint, root, options)
 	if err != nil {
 		return err
 	}
-	defer c.Close()
-
-	filesys := &FS{
-		database:      database,
-		mountPoint:    mountPoint,
-		storageSystem: storage,
-	}
-	if err := fs.Serve(c, filesys); err != nil {
-		return err
-	}
-
-	// check if the mount process has an error to report
-	<-c.Ready
-	if err := c.MountError; err != nil {
-		return err
-	}
-
+	// Block until the filesystem is unmounted.
+	server.Wait()
 	return nil
 }
 
-type FS struct {
-	database      *sql.DB
-	mountPoint    string
-	storageSystem storage.FileStorage
-}
-
-var _ fs.FS = (*FS)(nil)
-
-func (f *FS) Root() (fs.Node, error) {
-	n := &Dir{
-		database:      f.database,
-		storageSystem: f.storageSystem,
-		mountPoint:    f.mountPoint,
+// newRootDir creates the root directory of a cotfs filesystem.
+func newRootDir(database *sql.DB, mountPoint string, storageSystem storage.FileStorage) *Dir {
+	return &Dir{
+		database:      database,
+		mountPoint:    mountPoint,
+		storageSystem: storageSystem,
 	}
-	return n, nil
 }
 
+// fileIno returns the kernel inode number for a file record. The database ID
+// uniquely identifies the file, so the same file seen under different tag
+// directories is recognized as the same kernel inode (a hard link). IDs start
+// at 1, which is reserved for the root directory, so they're offset by one.
+func fileIno(id int64) uint64 {
+	return uint64(id) + 1
+}
+
+// Dir is a directory in the cotfs filesystem, corresponding to a set of tags
+// that co-occur. The root directory has a nil path.
 type Dir struct {
+	fs.Inode
 	database *sql.DB
 	// nil for the root directory
 	path          []metadata.TagInfo
@@ -81,444 +115,533 @@ type Dir struct {
 	storageSystem storage.FileStorage
 }
 
-var _ fs.Node = (*Dir)(nil)
-
-func tagAttr(a *fuse.Attr) {
-	a.Size = 0
-	a.Mode = os.ModeDir | 0755
-
+// Getattr describes the directory. All cotfs directories are plain directories.
+func (d *Dir) Getattr(_ context.Context, _ fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	dirAttrs(&out.Attr)
+	return 0
 }
 
-func (d *Dir) Attr(ctx context.Context, a *fuse.Attr) error {
-	if d.path == nil {
-		// root directory
-		a.Mode = os.ModeDir | 0755
-		return nil
-	}
-	tagAttr(a)
-	return nil
+// dirAttrs describes a cotfs directory. Only the permission bits are set;
+// the file type comes from the inode's stable attributes.
+func dirAttrs(attr *fuse.Attr) {
+	attr.Size = 0
+	attr.Mode = 0o755
+	setOwner(attr)
 }
 
-var _ = fs.NodeSymlinker(&Dir{})
+// setOwner attributes an inode to the user who mounted the filesystem.
+// cotfs inodes are cotfs records, not the underlying files, and macFUSE
+// enforces kernel-side permission checks against the reported owner:
+// without this, the mounting user is denied write access to their own
+// volume (uid 0, mode 0755).
+func setOwner(attr *fuse.Attr) {
+	attr.Uid = uint32(os.Getuid())
+	attr.Gid = uint32(os.Getgid())
+}
 
-// Responds to symlink calls by adding the tags corresponding to the destination to the file specified by the target
-// If the target of the link resides outside the cotfs file system, a new File database entry will be created pointing
-// to the underlying file.
-func (d *Dir) Symlink(ctx context.Context, req *fuse.SymlinkRequest) (fs.Node, error) {
-	//no links in the root
-	if d.path == nil {
-		return nil, fuse.EPERM
+// Symlink responds to symlink calls by adding the tags corresponding to the
+// link target to the file. If the target lives outside the cotfs filesystem,
+// a new file record is created pointing at the underlying file. The new entry
+// is presented as a symlink to the underlying file (see handleCrossDeviceLink
+// for why).
+func (d *Dir) Symlink(ctx context.Context, target, _ string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	ops, attr, errno := d.symlinkEntry(target)
+	if errno != 0 {
+		return nil, errno
 	}
-	absDirPath, fileName := convertToAbsolutePath(d.path, req.Target, d.mountPoint)
-	if strings.Index(absDirPath, d.mountPoint) == 0 {
+	if errno := fillAttrs(ops, &out.Attr); errno != 0 {
+		return nil, errno
+	}
+	return d.NewInode(ctx, ops, attr), 0
+}
+
+// symlinkEntry implements the Symlink operation without creating an inode, so
+// that it can be tested without a running server. It returns the operations
+// for the new entry and its stable attributes.
+func (d *Dir) symlinkEntry(target string) (fs.InodeEmbedder, fs.StableAttr, syscall.Errno) {
+	if d.path == nil {
+		// Links in the root would create untagged files.
+		return nil, fs.StableAttr{}, syscall.EPERM
+	}
+	absDirPath, fileName := convertToAbsolutePath(d.path, target, d.mountPoint)
+	if strings.HasPrefix(absDirPath, d.mountPoint) {
 		return d.handleWithinFSLink(absDirPath, fileName)
-	} else {
-		// target is a real file outside our filesystem.
-		return d.handleCrossDeviceLink(absDirPath, fileName)
 	}
+	// The target is a real file outside our filesystem.
+	return d.handleCrossDeviceLink(absDirPath, fileName)
 }
 
-// Handles linking to a file that resides outside this cotfs file system. This function will find or create a new file
-// record (only 1 file record per absolute path is permitted) and apply the tags from the destination directory to the
-// file record.
-func (d *Dir) handleCrossDeviceLink(absDirPath string, fileName string) (fs.Node, error) {
-	// first make sure it is a file
-	fi, err := d.storageSystem.Stat(fmt.Sprintf("%s%c%s", absDirPath, os.PathSeparator, fileName))
+// handleCrossDeviceLink handles linking to a file that resides outside this
+// cotfs filesystem. It ensures a file record exists for the target — only
+// one record per absolute path is permitted — and applies the tags from the
+// destination directory to it.
+func (d *Dir) handleCrossDeviceLink(absDirPath, fileName string) (fs.InodeEmbedder, fs.StableAttr, syscall.Errno) {
+	fi, err := d.storageSystem.Stat(filepath.Join(absDirPath, fileName))
 	if err != nil {
-		return nil, err
+		return nil, fs.StableAttr{}, fuse.ToErrno(err)
 	}
-	if fi.Mode().IsDir() {
-		// TODO: if target is a directory, recursively traverse it and add all the files,
-		//  treating Intermediate subdirs as tags; for now, just return error
-		return nil, fuse.EPERM
+	if fi.IsDir() {
+		// TODO: if the target is a directory, recursively traverse it and add
+		// all the files, treating intermediate subdirs as tags; for now, just
+		// refuse.
+		return nil, fs.StableAttr{}, syscall.EPERM
 	}
-	// See if the file already exists
-	info, err := db.FindFileByAbsPath(d.database, fileName, absDirPath)
+	// EnsureFileInPath creates the record if needed and tags it; if the file
+	// is already known, this just adds any missing tags. We use the existing
+	// file name regardless of what the link specified.
+	info, err := db.EnsureFileInPath(d.database, fileName, absDirPath, d.path)
 	if err != nil {
-		return nil, err
+		return nil, fs.StableAttr{}, fuse.ToErrno(err)
 	}
-	if info.Id == metadata.UnknownFile.Id {
-		// create the file record; we use the existing file name regardless of what the link specified
-		info, err = db.CreateFileInPath(d.database, fileName, absDirPath, d.path)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		// file already exists, just need to tag it
-		err = db.TagFile(d.database, info.Id, d.path)
-	}
-	return &File{fileInfo: info, storage: d.storageSystem, newSymlink: true}, err
+	node := &File{fileInfo: info, storage: d.storageSystem}
+	// Present the new entry as a symlink to the underlying file; without
+	// this, ln reports "invalid argument" when linking a file. The mode type
+	// is part of an inode's identity and cannot change afterwards, so the
+	// entry stays a symlink for as long as the kernel caches it; once the
+	// cache expires, a fresh lookup presents it as a regular file. It gets an
+	// automatically assigned inode number, because the same file record may
+	// already be known as a regular file under a different directory.
+	attr := fs.StableAttr{Mode: syscall.S_IFLNK}
+	return node, attr, 0
 }
 
-// Handles creation of a link to a file that is already under management by cotfs by looking up the tags that correspond
-// to the absoluteDirPath and applying the tags from the destination directory to the file.
-// An error is returned if any of the tags in the path don't exist or the file doesn't exist.
-func (d *Dir) handleWithinFSLink(absDirPath string, fileName string) (fs.Node, error) {
-	// if we're within our mount point, then strip it off and convert to a set of TagInfos
-	noMountPath := strings.Replace(absDirPath, d.mountPoint, "", 1)
-	if strings.IndexRune(noMountPath, os.PathSeparator) == 0 {
-		noMountPath = noMountPath[1:]
-	}
+// handleWithinFSLink handles creation of a link to a file that is already
+// managed by cotfs by applying the tags from the destination directory to the
+// file. An error is returned if any of the tags in the path don't exist or
+// the file doesn't exist.
+func (d *Dir) handleWithinFSLink(absDirPath, fileName string) (fs.InodeEmbedder, fs.StableAttr, syscall.Errno) {
+	// Strip the mount point off and convert the remainder to a set of tags.
+	noMountPath := strings.TrimPrefix(absDirPath, d.mountPoint)
+	noMountPath = strings.TrimPrefix(noMountPath, string(os.PathSeparator))
 	path, err := convertPathToTags(d.database, noMountPath)
 	if err != nil {
-		return nil, err
+		return nil, fs.StableAttr{}, fuse.ToErrno(err)
 	}
-	// now make sure the file exists
 	files, err := db.GetFilesWithTags(d.database, path, fileName)
 	if err != nil {
-		return nil, err
+		return nil, fs.StableAttr{}, fuse.ToErrno(err)
 	}
-	if files == nil || len(files) == 0 {
-		// file not found
-		return nil, fuse.ENOENT
-	} else if len(files) > 1 {
-		// more than 1 file matches
-		return nil, fuse.EPERM
+	if len(files) == 0 {
+		return nil, fs.StableAttr{}, syscall.ENOENT
 	}
-	// apply destination tags to the file
-	err = db.TagFile(d.database, files[0].Id, d.path)
-	if err != nil {
-		return nil, err
+	if len(files) > 1 {
+		// More than one file matches; the reference is ambiguous.
+		return nil, fs.StableAttr{}, syscall.EPERM
 	}
-	return &File{fileInfo: files[0], storage: d.storageSystem, newSymlink: true}, nil
+	if err := db.TagFile(d.database, files[0].Id, d.path); err != nil {
+		return nil, fs.StableAttr{}, fuse.ToErrno(err)
+	}
+	node := &File{fileInfo: files[0], storage: d.storageSystem}
+	// See handleCrossDeviceLink for why new links are presented as symlinks
+	// with automatically assigned inode numbers.
+	attr := fs.StableAttr{Mode: syscall.S_IFLNK}
+	return node, attr, 0
 }
 
-// Converts an absolute directory path to an array of tag info objects
+// convertPathToTags converts an absolute directory path (relative to the
+// mount point) to a slice of tag info.
 func convertPathToTags(database *sql.DB, dirPath string) ([]metadata.TagInfo, error) {
 	tokens := strings.Split(dirPath, string(os.PathSeparator))
-	//build up a "path" array
 	tags := make([]metadata.TagInfo, len(tokens))
-	for i, tag := range tokens {
-		var tagInfo metadata.TagInfo
-		var err error
+	for i, token := range tokens {
+		var (
+			tagInfo metadata.TagInfo
+			err     error
+		)
 		if i == 0 {
-			// if at the root, just lookup the tag
-			tagInfo, err = db.GetTag(database, tag)
+			// At the root: just look up the tag.
+			tagInfo, err = db.GetTag(database, token)
 		} else {
-			// otherwise, look for co-incident tag
-			tagInfo, err = db.GetCoincidentTag(database, tag, tags[i-1].Text)
+			// Otherwise, look for a tag that co-occurs with the previous one.
+			tagInfo, err = db.GetCoincidentTag(database, token, tags[i-1].Text)
 		}
 		if err != nil {
 			return nil, err
 		}
 		if tagInfo.Id == metadata.UnknownTag.Id {
-			// not found return error
-			return nil, fuse.ENOENT
+			return nil, syscall.ENOENT
 		}
 		tags[i] = tagInfo
 	}
 	return tags, nil
 }
 
-// Converts a path string to an absolute path, treating the path parameter as the current working directory (used when
-// resolving relative paths).
-func convertToAbsolutePath(path []metadata.TagInfo, newPath string, mountPoint string) (string, string) {
+// convertToAbsolutePath converts a path to an absolute path, treating the
+// given tag path as the current working directory (used when resolving
+// relative paths). ".." tokens that would escape above the filesystem root
+// are clamped at the root.
+func convertToAbsolutePath(path []metadata.TagInfo, newPath, mountPoint string) (string, string) {
+	if strings.HasPrefix(newPath, string(os.PathSeparator)) {
+		// Already an absolute path.
+		dir, file := filepath.Split(newPath)
+		return filepath.Clean(dir), file
+	}
+	// Build the working directory from the mount point and the current tags.
+	cwd := strings.Split(mountPoint, string(os.PathSeparator))
+	if cwd[0] == "" {
+		// POSIX absolute mount points start with a separator, which produces
+		// an empty first element.
+		cwd = cwd[1:]
+	}
+	for _, tag := range path {
+		cwd = append(cwd, tag.Text)
+	}
 
-	if strings.Index(newPath, string(os.PathSeparator)) == 0 {
-		// already an absolute path
-		lastSep := strings.LastIndex(newPath, string(os.PathSeparator))
-		return filepath.Clean(newPath[0:lastSep]), newPath[lastSep+1:]
-	}
-	cwd := make([]string, len(path))
-	for i, t := range path {
-		cwd[i] = t.Text
-	}
-	// get the absolute path to the working directory by combining with the mount point
-	mountSplit := strings.Split(mountPoint, string(os.PathSeparator))
-	if mountSplit[0] == "" {
-		cwd = append(mountSplit[1:], cwd...)
-	} else {
-		cwd = append(mountSplit, cwd...)
-	}
-
-	// apply the tokens in the new path to the current working directory to get the final path
-	tokens := strings.Split(newPath, string(os.PathSeparator))
+	// Apply the tokens in the new path to the working directory. The last
+	// token is always the file name.
 	var fileName string
-	for i, t := range tokens {
-		if t == "." {
+	tokens := strings.Split(newPath, string(os.PathSeparator))
+	for i, token := range tokens {
+		switch {
+		case token == "" || token == ".":
 			continue
-		}
-		if i == len(tokens)-1 {
-			fileName = t
-		} else if t == ".." {
-			cwd = cwd[:len(cwd)-1]
-		} else {
-			cwd = append(cwd, t)
+		case i == len(tokens)-1:
+			fileName = token
+		case token == "..":
+			if len(cwd) > 0 {
+				cwd = cwd[:len(cwd)-1]
+			}
+		default:
+			cwd = append(cwd, token)
 		}
 	}
-	return filepath.Clean(fmt.Sprintf("%s%s",
-		string(os.PathSeparator), strings.Join(cwd, string(os.PathSeparator)))), fileName
-
+	return filepath.Clean(string(os.PathSeparator) + strings.Join(cwd, string(os.PathSeparator))), fileName
 }
 
-var _ = fs.NodeLinker(&Dir{})
+// Link responds to hard link requests by applying the tags corresponding to
+// the destination directory to the file. Only files can be linked, and links
+// in the root are not allowed (they would be untagged files).
+func (d *Dir) Link(_ context.Context, target fs.InodeEmbedder, _ string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	node, errno := d.linkEntry(target)
+	if errno != 0 {
+		return nil, errno
+	}
+	if errno := fillAttrs(node, &out.Attr); errno != 0 {
+		return nil, errno
+	}
+	// Return the target's existing inode, so that the kernel treats the new
+	// name as a hard link to it.
+	return node.EmbeddedInode(), 0
+}
 
-// Respond to hard link requests by applying the tags corresponding to the destination directory to the file.
-// We only support linking to files and do not allow links in the root (as that would be an untagged file).
-func (d *Dir) Link(ctx context.Context, req *fuse.LinkRequest, old fs.Node) (fs.Node, error) {
-	//no links in the root
+// linkEntry implements the Link operation: it tags the target file with the
+// tags of the destination directory.
+func (d *Dir) linkEntry(target fs.InodeEmbedder) (*File, syscall.Errno) {
 	if d.path == nil {
-		return nil, fuse.EPERM
+		return nil, syscall.EPERM
 	}
-	//ignore name, always use same name from existing file, just create a link by tagging
-	switch node := old.(type) {
-	case *Dir:
-		return nil, fuse.EPERM
-	case *File:
-		err := db.TagFile(d.database, node.fileInfo.Id, d.path)
-		if err != nil {
-			return nil, err
-		}
+	node, ok := target.(*File)
+	if !ok {
+		// Only files can be linked into a directory.
+		return nil, syscall.EPERM
 	}
-	return old, nil
+	// Ignore the requested name; the file keeps its existing name. Linking is
+	// just a matter of tagging.
+	if err := db.TagFile(d.database, node.fileInfo.Id, d.path); err != nil {
+		return nil, fuse.ToErrno(err)
+	}
+	return node, 0
 }
 
-var _ = fs.NodeMkdirer(&Dir{})
+// Mkdir responds to mkdir calls by creating a tag and linking it to the tags
+// in the current path.
+func (d *Dir) Mkdir(ctx context.Context, name string, _ uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	node, errno := d.mkdirEntry(name)
+	if errno != 0 {
+		return nil, errno
+	}
+	dirAttrs(&out.Attr)
+	return d.NewInode(ctx, node, fs.StableAttr{Mode: syscall.S_IFDIR}), 0
+}
 
-// Respond to mkdir calls by creating a tag and linking it to the tags in the current path.
-func (d *Dir) Mkdir(ctx context.Context, req *fuse.MkdirRequest) (fs.Node, error) {
-	tag, err := db.AddTag(d.database, req.Name, d.path)
+// mkdirEntry implements the Mkdir operation without creating an inode, so
+// that it can be tested without a running server.
+func (d *Dir) mkdirEntry(name string) (fs.InodeEmbedder, syscall.Errno) {
+	tag, err := db.AddTag(d.database, name, d.path)
 	if err != nil {
-		return nil, err
+		return nil, fuse.ToErrno(err)
 	}
 	return &Dir{
 		database:      d.database,
 		path:          appendIfNotFound(d.path, tag),
-		storageSystem: d.storageSystem,
 		mountPoint:    d.mountPoint,
-	}, nil
+		storageSystem: d.storageSystem,
+	}, 0
 }
 
-// Respond to rm by removing a tag (for removing directories) or un-tagging a file
-func (d *Dir) Remove(ctx context.Context, req *fuse.RemoveRequest) error {
-	if req.Dir {
-		return d.handleTagRm(req)
-	} else {
-		return d.handleFileRm(req)
-	}
+// Unlink responds to rm by untagging a file, pushing the file "up" a
+// directory.
+func (d *Dir) Unlink(_ context.Context, name string) syscall.Errno {
+	return d.handleFileRm(name)
 }
 
-// Disassociates a tag with its parent tag or, if at the root, removes the tag entirely. Removals will be rejected
-// if the removal would leave any file un-tagged.
-func (d *Dir) handleTagRm(req *fuse.RemoveRequest) error {
-	// first get metadata corresponding to tag
+// Rmdir responds to rmdir by disassociating a tag with its parent tag or, if
+// at the root, by removing the tag entirely.
+func (d *Dir) Rmdir(_ context.Context, name string) syscall.Errno {
+	return d.handleTagRm(name)
+}
+
+// handleTagRm disassociates a tag with its parent tag or, if at the root,
+// removes the tag entirely. Removals are rejected if the removal would leave
+// any file untagged.
+func (d *Dir) handleTagRm(name string) syscall.Errno {
 	var dirTag metadata.TagInfo
 	var err error
-	if d.path != nil {
-		dirTag, err = db.GetCoincidentTag(d.database, req.Name, d.path[0].Text)
+	if len(d.path) > 0 {
+		dirTag, err = db.GetCoincidentTag(d.database, name, d.path[0].Text)
 	} else {
-		dirTag, err = db.GetTag(d.database, req.Name)
+		dirTag, err = db.GetTag(d.database, name)
 	}
-
 	if err != nil {
-		return err
+		return fuse.ToErrno(err)
 	}
 	if dirTag.Id == metadata.UnknownTag.Id {
-		return fuse.ENOENT
+		return syscall.ENOENT
 	}
-	// if any files have ONLY this tag, refuse to remove because "not empty"
+	// If any files have ONLY this tag, refuse to remove because "not empty".
 	count, err := db.GetFileCountWithSingleTag(d.database, dirTag)
 	if err != nil {
-		return err
+		return fuse.ToErrno(err)
 	}
 	if count > 0 {
-		return fuse.Errno(syscall.ENOTEMPTY)
+		return errNotEmpty
 	}
 
-	// remove tag from files with this particular set of tags (essentially pushing them "up" a directory)
-	err = db.UntagFiles(d.database, appendIfNotFound(d.path, dirTag))
-	if err != nil {
-		return err
+	// Remove the tag from files with this particular set of tags (essentially
+	// pushing them "up" a directory).
+	if err := db.UntagFiles(d.database, appendIfNotFound(d.path, dirTag)); err != nil {
+		return fuse.ToErrno(err)
 	}
-	// remove tag_assoc record for parent if there is one
-	if d.path != nil && len(d.path) > 0 {
-		db.UnassociateTag(d.database, d.path[len(d.path)-1], dirTag)
+	// Remove the tag_assoc record for the parent, if there is one.
+	if len(d.path) > 0 {
+		if err := db.UnassociateTag(d.database, d.path[len(d.path)-1], dirTag); err != nil {
+			return fuse.ToErrno(err)
+		}
 	}
-	// if no more files with tag present, remove tag
+	// If no files are tagged with it anymore, remove the tag itself.
 	count, err = db.CountFilesWithTag(d.database, dirTag)
 	if err != nil {
-		return err
+		return fuse.ToErrno(err)
 	}
 	if count == 0 {
-		return db.DeleteTag(d.database, dirTag)
+		return fuse.ToErrno(db.DeleteTag(d.database, dirTag))
 	}
-
-	return fuse.Errno(syscall.ENOTEMPTY)
+	// The tag is still referenced by files in other directories, so it
+	// can't be removed entirely.
+	return errNotEmpty
 }
 
-// Removes a tag from a file.
-func (d *Dir) handleFileRm(req *fuse.RemoveRequest) error {
-	// if we're in the root, we can't have a file so return noent
-	if d.path == nil {
-		return fuse.ENOENT
+// handleFileRm removes a tag from a file, pushing the file "up" a directory.
+func (d *Dir) handleFileRm(name string) syscall.Errno {
+	if len(d.path) == 0 {
+		// Files are not allowed at the root.
+		return syscall.ENOENT
 	}
-	//if it's a file, just unlink from this tag
-	files, err := db.GetFilesWithTags(d.database, d.path, req.Name)
+	files, err := db.GetFilesWithTags(d.database, d.path, name)
 	if err != nil {
-		return err
+		return fuse.ToErrno(err)
 	}
-	if files == nil || len(files) == 0 {
-		return fuse.ENOENT
+	if len(files) == 0 {
+		return syscall.ENOENT
 	}
+	tagId := d.path[len(d.path)-1].Id
 	for _, file := range files {
-		err := db.UntagFile(d.database, file.Id, d.path[len(d.path)-1].Id)
-		if err != nil {
-			return err
+		if err := db.UntagFile(d.database, file.Id, tagId); err != nil {
+			return fuse.ToErrno(err)
 		}
 	}
-	return nil
+	return 0
 }
 
-var _ = fs.NodeRequestLookuper(&Dir{})
+// Lookup looks up a single name within a directory. Names can be either a
+// co-occurring tag or a file.
+func (d *Dir) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	ops, attr, errno := d.lookupEntry(name)
+	if errno != 0 {
+		return nil, errno
+	}
+	if errno := fillAttrs(ops, &out.Attr); errno != 0 {
+		return nil, errno
+	}
+	return d.NewInode(ctx, ops, attr), 0
+}
 
-// Looks up a single name within a directory. Names can be either a co-incident tag or a file.
-func (d *Dir) Lookup(ctx context.Context, req *fuse.LookupRequest, resp *fuse.LookupResponse) (fs.Node, error) {
-
-	var err error
-	var foundTag metadata.TagInfo
-	if d.path == nil || len(d.path) == 0 {
-		foundTag, err = db.FindTag(d.database, req.Name)
-		if err != nil {
-			return nil, err
-		}
+// lookupEntry implements the Lookup operation without creating an inode, so
+// that it can be tested without a running server. It returns the operations
+// for the named entry and its stable attributes.
+func (d *Dir) lookupEntry(name string) (fs.InodeEmbedder, fs.StableAttr, syscall.Errno) {
+	var (
+		foundTag metadata.TagInfo
+		err      error
+	)
+	if len(d.path) == 0 {
+		foundTag, err = db.GetTag(d.database, name)
 	} else {
-		//now we need to see if the name corresponds to a directory. We have to hit the db for that
-		//doesn't matter which tag we use to check for co-incidence so just pick the first
-		foundTag, err = db.GetCoincidentTag(d.database, req.Name, d.path[0].Text)
-		if err != nil {
-			return nil, err
-		}
+		// Check whether the name corresponds to a directory by looking for a
+		// tag that co-occurs with the current path. It doesn't matter which
+		// tag we use for the check, so just pick the first.
+		foundTag, err = db.GetCoincidentTag(d.database, name, d.path[0].Text)
+	}
+	if err != nil {
+		return nil, fs.StableAttr{}, fuse.ToErrno(err)
 	}
 	if foundTag.Id != metadata.UnknownTag.Id {
-		//since we don't allow file listing in the root, we know this must be a directory
+		// Since we don't allow file listing in the root, this must be a
+		// directory. Directories get automatically assigned inode numbers:
+		// the same tag can appear under more than one parent directory, and
+		// a kernel directory inode may not have more than one parent.
+		attr := fs.StableAttr{Mode: syscall.S_IFDIR}
 		return &Dir{
 			database:      d.database,
 			path:          appendIfNotFound(d.path, foundTag),
-			storageSystem: d.storageSystem,
 			mountPoint:    d.mountPoint,
-		}, nil
+			storageSystem: d.storageSystem,
+		}, attr, 0
 	}
-	info, _ := db.GetFilesWithTags(d.database, d.path, req.Name)
-	if info != nil && len(info) > 0 {
+	if len(d.path) == 0 {
+		// Files are not allowed at the root.
+		return nil, fs.StableAttr{}, syscall.ENOENT
+	}
+	info, err := db.GetFilesWithTags(d.database, d.path, name)
+	if err != nil {
+		return nil, fs.StableAttr{}, fuse.ToErrno(err)
+	}
+	if len(info) > 0 {
+		// The file's database ID serves as its inode number, so that the same
+		// file seen under different tag directories is recognized as the same
+		// kernel inode.
+		attr := fs.StableAttr{Mode: syscall.S_IFREG, Ino: fileIno(info[0].Id)}
 		return &File{
 			fileInfo: info[0],
 			storage:  d.storageSystem,
-		}, nil
+		}, attr, 0
 	}
-	return nil, fuse.ENOENT
-
+	return nil, fs.StableAttr{}, syscall.ENOENT
 }
 
-var _ = fs.HandleReadDirAller(&Dir{})
-
-// Lists all contents of a directory
-func (d *Dir) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
-
-	var res []fuse.Dirent
-
+// Readdir lists all contents of the directory.
+func (d *Dir) Readdir(_ context.Context) (fs.DirStream, syscall.Errno) {
+	var res []fuse.DirEntry
 	tags, err := db.GetCoincidentTags(d.database, d.path, "")
 	if err != nil {
-		return nil, err
+		return nil, fuse.ToErrno(err)
 	}
 	for _, tag := range tags {
-		res = append(res, fuse.Dirent{Type: fuse.DT_Dir, Name: tag.Text})
+		res = append(res, fuse.DirEntry{Mode: syscall.S_IFDIR, Name: tag.Text})
 	}
 
-	// TODO: batch files in pseudo-directory if too many to list
-	// for now, only list files if not in the root
-	if d.path != nil && len(d.path) > 0 {
-		files, fileError := db.GetFilesWithTags(d.database, d.path, "")
-		if fileError != nil {
-			return nil, fileError
+	// TODO: batch files in pseudo-directory if too many to list.
+	// For now, only list files outside the root.
+	if len(d.path) > 0 {
+		files, err := db.GetFilesWithTags(d.database, d.path, "")
+		if err != nil {
+			return nil, fuse.ToErrno(err)
 		}
 		for _, file := range files {
-			res = append(res, fuse.Dirent{Name: file.Name, Type: fuse.DT_File})
+			res = append(res, fuse.DirEntry{Mode: syscall.S_IFREG, Name: file.Name, Ino: fileIno(file.Id)})
 		}
 	}
-	return res, nil
+	return fs.NewListDirStream(res), 0
 }
 
+// fillAttrs populates attr with the attributes of the given node. Only the
+// permission bits are set; the file type comes from the inode's stable
+// attributes.
+func fillAttrs(ops fs.InodeEmbedder, attr *fuse.Attr) syscall.Errno {
+	switch o := ops.(type) {
+	case *File:
+		return o.fillAttrs(attr)
+	case *Dir:
+		dirAttrs(attr)
+		return 0
+	}
+	return syscall.EIO
+}
+
+// File is a file in the cotfs filesystem. cotfs files are references to real
+// files in the underlying storage system, tagged with one or more tags.
 type File struct {
-	fileInfo   metadata.FileInfo
-	storage    storage.FileStorage
-	newSymlink bool
+	fs.Inode
+	fileInfo metadata.FileInfo
+	storage  storage.FileStorage
 }
 
-var _ fs.Node = (*File)(nil)
+// Getattr describes the file, pulling its metadata from the underlying storage
+// system.
+func (f *File) Getattr(_ context.Context, _ fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	return f.fillAttrs(&out.Attr)
+}
 
-func (f *File) Attr(ctx context.Context, a *fuse.Attr) error {
-
-	stat, err := os.Stat(fmt.Sprintf("%s%c%s", f.fileInfo.Path, os.PathSeparator, f.fileInfo.Name))
+// fillAttrs populates attr with the file's metadata from the underlying
+// storage system. Only the permission bits are set; the file type comes from
+// the inode's stable attributes.
+func (f *File) fillAttrs(attr *fuse.Attr) syscall.Errno {
+	stat, err := f.storage.Stat(filepath.Join(f.fileInfo.Path, f.fileInfo.Name))
 	if err != nil {
-		return err
+		return fuse.ToErrno(err)
 	}
-
-	a.Size = uint64(stat.Size())
-	if f.newSymlink {
-		//  if we don't do this, we'll get an error from ln saying illegal argument when we link a file
-		a.Mode = stat.Mode() | os.ModeSymlink
-	} else {
-		a.Mode = stat.Mode()
-	}
-	a.Mtime = stat.ModTime()
-	a.Ctime = getCreateTime(stat)
-	a.Crtime = a.Ctime
-
-	return nil
+	attr.Size = uint64(stat.Size())
+	attr.Mode = uint32(stat.Mode().Perm())
+	setOwner(attr)
+	setTimes(attr, stat.ModTime(), getCreateTime(stat))
+	return 0
 }
 
-var _ = fs.NodeOpener(&File{})
+// setTimes sets the modification and change times on attr. Zero times are
+// left unset.
+func setTimes(attr *fuse.Attr, mod, change time.Time) {
+	if !mod.IsZero() {
+		attr.Mtime = uint64(mod.Unix())
+		attr.Mtimensec = uint32(mod.Nanosecond())
+	}
+	if !change.IsZero() {
+		attr.Ctime = uint64(change.Unix())
+		attr.Ctimensec = uint32(change.Nanosecond())
+		setCreateTimes(attr, change)
+	}
+}
 
-func (f *File) Open(ctx context.Context, req *fuse.OpenRequest, resp *fuse.OpenResponse) (fs.Handle, error) {
-
-	r, err := f.storage.Open(fmt.Sprintf("%s%c%s", f.fileInfo.Path, os.PathSeparator, f.fileInfo.Name))
+// Open opens the underlying file for reading.
+func (f *File) Open(_ context.Context, _ uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	r, err := f.storage.Open(filepath.Join(f.fileInfo.Path, f.fileInfo.Name))
 	if err != nil {
-		return nil, err
+		return nil, 0, fuse.ToErrno(err)
 	}
-	return &FileHandle{r: r}, nil
+	return &FileHandle{r: r}, 0, 0
 }
 
+// Readlink returns the path of the underlying file this cotfs entry refers
+// to.
+func (f *File) Readlink(_ context.Context) ([]byte, syscall.Errno) {
+	return []byte(filepath.Join(f.fileInfo.Path, f.fileInfo.Name)), 0
+}
+
+// FileHandle is an open cotfs file.
 type FileHandle struct {
 	r storage.File
 }
 
-var _ fs.Handle = (*FileHandle)(nil)
-
-var _ fs.HandleReleaser = (*FileHandle)(nil)
-
-func (fh *FileHandle) Release(ctx context.Context, req *fuse.ReleaseRequest) error {
-	return fh.r.Close()
-}
-
-var _ = fs.NodeReadlinker(&File{})
-
-func (f *File) Readlink(ctx context.Context, req *fuse.ReadlinkRequest) (string, error) {
-	// we convert any cached symlinks back to regular nodes
-	// TODO this works except where you try to open the linked file right after linking; fix that limitation
-	f.newSymlink = false
-	return "", nil
-}
-
-var _ = fs.HandleReader(&FileHandle{})
-
-func (fh *FileHandle) Read(ctx context.Context, req *fuse.ReadRequest, resp *fuse.ReadResponse) error {
-	// We don't actually enforce Offset to match where previous read
-	// ended. Maybe we should, but that would mean'd we need to track
-	// it. The kernel *should* do it for us, based on the
-	// fuse.OpenNonSeekable flag.
-	//
-	// One exception to the above is if we fail to fully populate a
-	// page cache page; a read into page cache is always page aligned.
-	// Make sure we never serve a partial read, to avoid that.
-	buf := make([]byte, req.Size)
-	n, err := io.ReadFull(fh.r, buf)
-	if err == io.ErrUnexpectedEOF || err == io.EOF {
+// Read serves a read request from the underlying file, honoring the requested
+// offset.
+func (fh *FileHandle) Read(_ context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	n, err := fh.r.ReadAt(dest, off)
+	if errors.Is(err, io.EOF) {
+		// A short read at the end of the file is not an error.
 		err = nil
 	}
-	resp.Data = buf[:n]
-	return err
+	if err != nil {
+		return nil, fuse.ToErrno(err)
+	}
+	return fuse.ReadResultData(dest[:n]), 0
 }
 
+// Release closes the underlying file.
+func (fh *FileHandle) Release(_ context.Context) syscall.Errno {
+	return fuse.ToErrno(fh.r.Close())
+}
+
+// appendIfNotFound appends newTag to tags unless a tag with the same text is
+// already present.
 func appendIfNotFound(tags []metadata.TagInfo, newTag metadata.TagInfo) []metadata.TagInfo {
 	for _, tag := range tags {
 		if tag.Text == newTag.Text {

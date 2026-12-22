@@ -1,19 +1,23 @@
 package cotfs
 
 import (
-	"bazil.org/fuse"
-	"bazil.org/fuse/fs"
 	"database/sql"
 	"errors"
 	"fmt"
-	"github.com/cfagiani/cotfs/internal/pkg/db"
-	"github.com/cfagiani/cotfs/internal/pkg/metadata"
-	"github.com/cfagiani/cotfs/internal/pkg/storage"
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/hanwen/go-fuse/v3/fs"
+	"github.com/hanwen/go-fuse/v3/fuse"
+
+	"github.com/cfagiani/cotfs/internal/pkg/db"
+	"github.com/cfagiani/cotfs/internal/pkg/metadata"
+	"github.com/cfagiani/cotfs/internal/pkg/storage"
 )
 
 var fileName = "myfile"
@@ -26,46 +30,37 @@ var threeTag = []metadata.TagInfo{
 var testMount = fmt.Sprintf("%cmymnt%ctmp", os.PathSeparator, os.PathSeparator)
 var testContent = "file contents"
 
-// Verifies the Root method returns a valid FS instance.
+// Verifies the root directory is constructed with all required fields.
 func TestFS_Root(t *testing.T) {
 	metaDb, storageSys := getMockFixtures(t)
 	defer metaDb.Close()
-	fs := &FS{
-		database:      metaDb,
-		storageSystem: storageSys,
-		mountPoint:    testMount,
+	dir := newRootDir(metaDb, testMount, storageSys)
+	if dir == nil {
+		t.Fatal("Could not get filesystem root")
 	}
-	node, err := fs.Root()
-	if err != nil || node == nil {
-		t.Error("Could not get filesystem root")
-	} else {
-		//make sure we get a Directory with nil for the path
-		dir, ok := node.(*Dir)
-		if !ok {
-			t.Error("Expected type of root node to be Dir")
-		} else {
-			if dir.mountPoint != testMount {
-				t.Error("Mount point not pushed down into root node")
-			}
-			if dir.storageSystem == nil {
-				t.Error("Storage subystem not pushed down into root node")
-			}
-			if dir.path != nil {
-				t.Errorf("Expected nil for path of root node but got array of length %d", len(dir.path))
-			}
-		}
+	if dir.database == nil {
+		t.Error("Database not pushed down into root node")
+	}
+	if dir.mountPoint != testMount {
+		t.Error("Mount point not pushed down into root node")
+	}
+	if dir.storageSystem == nil {
+		t.Error("Storage subsystem not pushed down into root node")
+	}
+	if dir.path != nil {
+		t.Errorf("Expected nil for path of root node but got array of length %d", len(dir.path))
 	}
 }
 
-// Verifies readDirAll returns a list of directory contents.
+// Verifies Readdir returns a list of directory contents.
 func TestDir_ReadDirAll(t *testing.T) {
 	metaDb, storageSys := getMockFixtures(t)
 	defer metaDb.Close()
 	tags := createTags(metaDb, 3, 3)
 	// tag some files
 
-	oneTagFile, _ := db.CreateFileInPath(metaDb, "one", "path1", []metadata.TagInfo{tags[0][1]})
-	twoTagFile, _ := db.CreateFileInPath(metaDb, "one", "path2", []metadata.TagInfo{tags[0][1], tags[1][1]})
+	oneTagFile, _ := db.EnsureFileInPath(metaDb, "one", "path1", []metadata.TagInfo{tags[0][1]})
+	twoTagFile, _ := db.EnsureFileInPath(metaDb, "one", "path2", []metadata.TagInfo{tags[0][1], tags[1][1]})
 	conditions := []struct {
 		path          []metadata.TagInfo
 		expectedDirs  []metadata.TagInfo
@@ -86,14 +81,19 @@ func TestDir_ReadDirAll(t *testing.T) {
 			path:          condition.path,
 			storageSystem: storageSys,
 		}
-		entries, err := dir.ReadDirAll(nil)
-		if err != nil {
-			t.Errorf("Could not read directory: %v", err)
+		stream, errno := dir.Readdir(nil)
+		if errno != 0 {
+			t.Errorf("Could not read directory: %v", errno)
 		} else {
 			fileCount := 0
 			dirCount := 0
-			for _, entry := range entries {
-				if entry.Type == fuse.DT_Dir {
+			for stream.HasNext() {
+				entry, errno := stream.Next()
+				if errno != 0 {
+					t.Errorf("Could not read directory entry: %v", errno)
+					break
+				}
+				if entry.Mode&syscall.S_IFMT == syscall.S_IFDIR {
 					dirCount++
 					// make sure it's in the expected list
 					if !containsDir(entry, condition.expectedDirs) {
@@ -106,6 +106,7 @@ func TestDir_ReadDirAll(t *testing.T) {
 					}
 				}
 			}
+			stream.Close()
 			if fileCount != len(condition.expectedFiles) {
 				t.Errorf("Expected %d files but found %d", len(condition.expectedFiles), fileCount)
 			}
@@ -121,11 +122,11 @@ func TestDir_Lookup(t *testing.T) {
 	metaDb, storageSys := getMockFixtures(t)
 	defer metaDb.Close()
 	tags := createTags(metaDb, 3, 3)
-	file1, _ := db.CreateFileInPath(metaDb, "fileInPath", "path1", []metadata.TagInfo{tags[0][1]})
+	file1, _ := db.EnsureFileInPath(metaDb, "fileInPath", "path1", []metadata.TagInfo{tags[0][1]})
 	conditions := []struct {
 		name         string
 		path         []metadata.TagInfo
-		expectedNode fs.Node
+		expectedNode fs.InodeEmbedder
 	}{
 		{file1.Name, []metadata.TagInfo{tags[0][1]}, &File{fileInfo: file1}},
 		{file1.Name, nil, nil},
@@ -142,58 +143,71 @@ func TestDir_Lookup(t *testing.T) {
 			path:          condition.path,
 			storageSystem: storageSys,
 		}
-		node, err := dir.Lookup(nil, &fuse.LookupRequest{Name: condition.name}, nil)
+		node, attr, errno := dir.lookupEntry(condition.name)
 
 		if condition.expectedNode == nil {
-			if node != nil || err != fuse.ENOENT {
-				t.Errorf("Expected lookup of %s to give NOENT error", condition.name)
+			if node != nil || errno != syscall.ENOENT {
+				t.Errorf("Expected lookup of %s to give ENOENT error", condition.name)
 			}
-		} else {
-			file, ok := node.(*File)
-			if ok {
-				//verify the required fields get populated
-				if file.storage == nil {
-					t.Error("Storage member of file struct was nil")
-				}
-				//if it's a file, check the file matches the info
-				expectedFile, ok := condition.expectedNode.(*File)
-				if !ok {
-					t.Error("Got a file node but didn't expect one")
-				}
-				if expectedFile.fileInfo.Name != file.fileInfo.Name {
-					t.Errorf("Expected lookup to find %s but got %s", expectedFile.fileInfo.Name, file.fileInfo.Name)
-				}
+			continue
+		}
+		if errno != 0 {
+			t.Errorf("Unexpected error looking up %s: %v", condition.name, errno)
+			continue
+		}
+		switch n := node.(type) {
+		case *File:
+			// verify the required fields get populated
+			if n.storage == nil {
+				t.Error("Storage member of file struct was nil")
+			}
+			// if it's a file, check the file matches the info
+			expectedFile, ok := condition.expectedNode.(*File)
+			if !ok {
+				t.Error("Got a file node but didn't expect one")
+			}
+			if expectedFile.fileInfo.Name != n.fileInfo.Name {
+				t.Errorf("Expected lookup to find %s but got %s", expectedFile.fileInfo.Name, n.fileInfo.Name)
+			}
+			if attr.Mode&syscall.S_IFMT != syscall.S_IFREG {
+				t.Errorf("Expected file to have a regular-file stable attr but got %o", attr.Mode)
+			}
+			if attr.Ino != fileIno(file1.Id) {
+				t.Errorf("Expected file inode %d but got %d", fileIno(file1.Id), attr.Ino)
+			}
+		case *Dir:
+			if n.storageSystem == nil || n.database == nil || n.path == nil {
+				t.Error("Dir structure contained nil fields")
+			}
+			if n.mountPoint != testMount {
+				t.Errorf("Expected dir to have %s as mountPoint but found %s", testMount, n.mountPoint)
+			}
+			if attr.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+				t.Errorf("Expected dir to have a directory stable attr but got %o", attr.Mode)
+			}
+			expectedDir, ok := condition.expectedNode.(*Dir)
+			if !ok {
+				t.Error("Got a dir node but didn't expect one")
+				continue
+			}
+			if len(n.path) != len(expectedDir.path) {
+				t.Errorf("Expected dir to have path of length %d but found %d", len(expectedDir.path), len(n.path))
 			} else {
-				dir, ok := node.(*Dir)
-				if ok {
-					if dir.storageSystem == nil || dir.database == nil || dir.path == nil {
-						t.Error("Dir structure contained nil fields")
-					}
-					if dir.mountPoint != testMount {
-						t.Errorf("Expected dir to have %s as mountPoint but found %s", testMount, dir.mountPoint)
-					}
-					expectedDir, ok := condition.expectedNode.(*Dir)
-					if !ok {
-						t.Error("Got a dir node but didn't expect one")
-					}
-					if len(dir.path) != len(expectedDir.path) {
-						t.Errorf("Expected dir to have path of length %d but found %d", len(expectedDir.path), len(dir.path))
-					} else {
-						for _, expectedTag := range expectedDir.path {
-							found := false
-							for _, foundTag := range dir.path {
-								if foundTag.Id == expectedTag.Id {
-									found = true
-									break
-								}
-							}
-							if !found {
-								t.Errorf("The tag %s was missing in the dir path", expectedTag.Text)
-							}
+				for _, expectedTag := range expectedDir.path {
+					found := false
+					for _, foundTag := range n.path {
+						if foundTag.Id == expectedTag.Id {
+							found = true
+							break
 						}
 					}
+					if !found {
+						t.Errorf("The tag %s was missing in the dir path", expectedTag.Text)
+					}
 				}
 			}
+		default:
+			t.Errorf("Unexpected node type %T", node)
 		}
 	}
 }
@@ -218,9 +232,9 @@ func TestDir_Mkdir(t *testing.T) {
 			path:          condition.path,
 			storageSystem: storageSys,
 		}
-		node, err := dir.Mkdir(nil, &fuse.MkdirRequest{Name: condition.name})
-		if err != nil {
-			t.Errorf("Could not mkdir: %v", err)
+		node, errno := dir.mkdirEntry(condition.name)
+		if errno != 0 {
+			t.Errorf("Could not mkdir: %v", errno)
 		} else {
 			dirNode, ok := node.(*Dir)
 			if !ok {
@@ -250,19 +264,19 @@ func TestDir_RemoveTag(t *testing.T) {
 	metaDb, storageSys := getMockFixtures(t)
 	defer metaDb.Close()
 	tags := createTags(metaDb, 3, 3)
-	db.CreateFileInPath(metaDb, "singleTagFile", "path1", []metadata.TagInfo{tags[0][0]})
-	db.CreateFileInPath(metaDb, "multiTagFile", "path2", []metadata.TagInfo{tags[0][0], tags[1][1]})
+	db.EnsureFileInPath(metaDb, "singleTagFile", "path1", []metadata.TagInfo{tags[0][0]})
+	db.EnsureFileInPath(metaDb, "multiTagFile", "path2", []metadata.TagInfo{tags[0][0], tags[1][1]})
 	conditions := []struct {
 		path           []metadata.TagInfo
 		name           string
-		expectedResult error
+		expectedResult syscall.Errno
 	}{
-		{nil, tags[0][0].Text, fuse.Errno(syscall.ENOTEMPTY)},
-		{nil, tags[0][1].Text, nil},
-		{[]metadata.TagInfo{tags[0][2]}, tags[1][2].Text, nil},
-		{[]metadata.TagInfo{tags[0][2]}, "not there", fuse.ENOENT},
-		{nil, "still not there", fuse.ENOENT},
-		{nil, tags[1][1].Text, nil},
+		{nil, tags[0][0].Text, errNotEmpty},
+		{nil, tags[0][1].Text, 0},
+		{[]metadata.TagInfo{tags[0][2]}, tags[1][2].Text, 0},
+		{[]metadata.TagInfo{tags[0][2]}, "not there", syscall.ENOENT},
+		{nil, "still not there", syscall.ENOENT},
+		{nil, tags[1][1].Text, 0},
 	}
 	var deletedTags []string
 	for _, condition := range conditions {
@@ -272,8 +286,8 @@ func TestDir_RemoveTag(t *testing.T) {
 			path:          condition.path,
 			storageSystem: storageSys,
 		}
-		result := dir.Remove(nil, &fuse.RemoveRequest{Name: condition.name, Dir: true})
-		if result == nil {
+		result := dir.Rmdir(nil, condition.name)
+		if result == 0 {
 			deletedTags = append(deletedTags, condition.name)
 		}
 		if result != condition.expectedResult {
@@ -294,24 +308,24 @@ func TestDir_RemoveFile(t *testing.T) {
 	metaDb, storageSys := getMockFixtures(t)
 	defer metaDb.Close()
 	tags := createTags(metaDb, 3, 3)
-	file1, _ := db.CreateFileInPath(metaDb, "singleTagFile", "path1", []metadata.TagInfo{tags[0][0]})
-	file2, _ := db.CreateFileInPath(metaDb, "multiTagFile", "path2", []metadata.TagInfo{tags[0][0], tags[1][1]})
+	file1, _ := db.EnsureFileInPath(metaDb, "singleTagFile", "path1", []metadata.TagInfo{tags[0][0]})
+	file2, _ := db.EnsureFileInPath(metaDb, "multiTagFile", "path2", []metadata.TagInfo{tags[0][0], tags[1][1]})
 	fileCount := 3
 	nameBase := "baseFile"
 	for i := 0; i < fileCount; i++ {
-		db.CreateFileInPath(metaDb, fmt.Sprintf("%s%d", nameBase, i), fmt.Sprintf("pathx%d", i), []metadata.TagInfo{tags[0][0]})
+		db.EnsureFileInPath(metaDb, fmt.Sprintf("%s%d", nameBase, i), fmt.Sprintf("pathx%d", i), []metadata.TagInfo{tags[0][0]})
 	}
 	conditions := []struct {
 		path           []metadata.TagInfo
 		name           string
-		expectedResult error
+		expectedResult syscall.Errno
 	}{
-		{nil, file1.Name, fuse.ENOENT},
-		{[]metadata.TagInfo{tags[0][0]}, file1.Name, nil},
-		{[]metadata.TagInfo{tags[1][1]}, "notThere", fuse.ENOENT},
-		{[]metadata.TagInfo{tags[0][0]}, file2.Name, nil},
-		{[]metadata.TagInfo{tags[1][1]}, file2.Name, nil},
-		{[]metadata.TagInfo{tags[0][0]}, fmt.Sprintf("%s*", nameBase), nil},
+		{nil, file1.Name, syscall.ENOENT},
+		{[]metadata.TagInfo{tags[0][0]}, file1.Name, 0},
+		{[]metadata.TagInfo{tags[1][1]}, "notThere", syscall.ENOENT},
+		{[]metadata.TagInfo{tags[0][0]}, file2.Name, 0},
+		{[]metadata.TagInfo{tags[1][1]}, file2.Name, 0},
+		{[]metadata.TagInfo{tags[0][0]}, fmt.Sprintf("%s*", nameBase), 0},
 	}
 	for _, condition := range conditions {
 		dir := &Dir{
@@ -320,7 +334,7 @@ func TestDir_RemoveFile(t *testing.T) {
 			path:          condition.path,
 			storageSystem: storageSys,
 		}
-		result := dir.Remove(nil, &fuse.RemoveRequest{Name: condition.name, Dir: false})
+		result := dir.Unlink(nil, condition.name)
 		if result != condition.expectedResult {
 			t.Errorf("Unexpected result when attempting to remove %s", condition.name)
 		}
@@ -346,21 +360,21 @@ func TestDir_Symlink(t *testing.T) {
 	metaDb, storageSys := getMockFixtures(t)
 	defer metaDb.Close()
 	tags := createTags(metaDb, 3, 3)
-	file1, _ := db.CreateFileInPath(metaDb, "singleTagFile", fmt.Sprintf("%cblah", os.PathSeparator), []metadata.TagInfo{tags[0][0]})
-	db.CreateFileInPath(metaDb, "singleTagFile2", "path2", []metadata.TagInfo{tags[0][0]})
+	file1, _ := db.EnsureFileInPath(metaDb, "singleTagFile", fmt.Sprintf("%cblah", os.PathSeparator), []metadata.TagInfo{tags[0][0]})
+	db.EnsureFileInPath(metaDb, "singleTagFile2", "path2", []metadata.TagInfo{tags[0][0]})
 	conditions := []struct {
 		path          []metadata.TagInfo
 		target        string
 		expectedName  string
-		expectedError error
+		expectedError syscall.Errno
 	}{
-		{nil, fmt.Sprintf("%s%c%s%c%s", testMount, os.PathSeparator, tags[0][0].Text, os.PathSeparator, file1.Name), "", fuse.EPERM},
-		{[]metadata.TagInfo{tags[0][1]}, fmt.Sprintf("%s%c%s%c%s*", testMount, os.PathSeparator, tags[0][0].Text, os.PathSeparator, file1.Name), "", fuse.EPERM},
-		{[]metadata.TagInfo{tags[0][1]}, fmt.Sprintf("%s%c%s%c%s", testMount, os.PathSeparator, tags[0][0].Text, os.PathSeparator, file1.Name), file1.Name, nil},
-		{[]metadata.TagInfo{tags[0][1]}, fmt.Sprintf("%s%c%s%cnotThere", testMount, os.PathSeparator, tags[0][0].Text, os.PathSeparator), "", fuse.ENOENT},
-		{[]metadata.TagInfo{tags[0][1]}, fmt.Sprintf("%croot%csomeDIR", os.PathSeparator, os.PathSeparator), "", fuse.EPERM},
-		{[]metadata.TagInfo{tags[0][2]}, fmt.Sprintf("%s%c%s", file1.Path, os.PathSeparator, file1.Name), file1.Name, nil},
-		{[]metadata.TagInfo{tags[0][2]}, fmt.Sprintf("%croot%cSomeFile", os.PathSeparator, os.PathSeparator), "SomeFile", nil},
+		{nil, fmt.Sprintf("%s%c%s%c%s", testMount, os.PathSeparator, tags[0][0].Text, os.PathSeparator, file1.Name), "", syscall.EPERM},
+		{[]metadata.TagInfo{tags[0][1]}, fmt.Sprintf("%s%c%s%c%s*", testMount, os.PathSeparator, tags[0][0].Text, os.PathSeparator, file1.Name), "", syscall.EPERM},
+		{[]metadata.TagInfo{tags[0][1]}, fmt.Sprintf("%s%c%s%c%s", testMount, os.PathSeparator, tags[0][0].Text, os.PathSeparator, file1.Name), file1.Name, 0},
+		{[]metadata.TagInfo{tags[0][1]}, fmt.Sprintf("%s%c%s%cnotThere", testMount, os.PathSeparator, tags[0][0].Text, os.PathSeparator), "", syscall.ENOENT},
+		{[]metadata.TagInfo{tags[0][1]}, fmt.Sprintf("%croot%csomeDIR", os.PathSeparator, os.PathSeparator), "", syscall.EPERM},
+		{[]metadata.TagInfo{tags[0][2]}, fmt.Sprintf("%s%c%s", file1.Path, os.PathSeparator, file1.Name), file1.Name, 0},
+		{[]metadata.TagInfo{tags[0][2]}, fmt.Sprintf("%croot%cSomeFile", os.PathSeparator, os.PathSeparator), "SomeFile", 0},
 	}
 	for _, condition := range conditions {
 		dir := &Dir{
@@ -370,16 +384,28 @@ func TestDir_Symlink(t *testing.T) {
 			storageSystem: storageSys,
 		}
 
-		node, err := dir.Symlink(nil, &fuse.SymlinkRequest{Target: condition.target})
-		if condition.expectedError != nil && condition.expectedError != err {
-			t.Errorf("Unexpected error during link %v", err)
-		} else if condition.expectedError == nil {
+		node, attr, errno := dir.symlinkEntry(condition.target)
+		if condition.expectedError != 0 {
+			if errno != condition.expectedError {
+				t.Errorf("Unexpected error during link %v", errno)
+			}
+		} else {
+			if errno != 0 {
+				t.Errorf("Unexpected error during link %v", errno)
+				continue
+			}
 			fileNode, ok := node.(*File)
 			if !ok {
 				t.Error("Symlink should return a file")
+				continue
 			}
 			if fileNode.fileInfo.Name != condition.expectedName {
 				t.Errorf("Expceted file to be named %s but found %s", condition.expectedName, fileNode.fileInfo.Name)
+			}
+			// New links are presented as symlinks via their stable
+			// attributes.
+			if attr.Mode&syscall.S_IFMT != syscall.S_IFLNK {
+				t.Errorf("Expected new link to have a symlink stable attr but got %o", attr.Mode)
 			}
 		}
 	}
@@ -393,9 +419,9 @@ func TestFile_Open(t *testing.T) {
 		fileInfo: metadata.FileInfo{Name: "someName", Path: "somePath"},
 		storage:  storageSys,
 	}
-	fileHandle, err := fileInfo.Open(nil, nil, nil)
-	if err != nil {
-		t.Errorf("Could not open file: %v", err)
+	fileHandle, _, errno := fileInfo.Open(nil, 0)
+	if errno != 0 {
+		t.Errorf("Could not open file: %v", errno)
 	}
 	if fileHandle == nil {
 		t.Error("Got a nil file handle from open")
@@ -406,9 +432,9 @@ func TestFile_Open(t *testing.T) {
 		fileInfo: metadata.FileInfo{Name: "thisWillERROR"},
 		storage:  storageSys,
 	}
-	_, err = fileInfo.Open(nil, nil, nil)
-	if err == nil {
-		t.Error("Expected and error from Open bug did not get one")
+	_, _, errno = fileInfo.Open(nil, 0)
+	if errno == 0 {
+		t.Error("Expected an error from Open but did not get one")
 	}
 }
 
@@ -422,20 +448,112 @@ func TestFileHandle_Read(t *testing.T) {
 	sizesToRead := []int{1, 5, 10, len(testContent), len(testContent) + 10}
 
 	for _, size := range sizesToRead {
-		fh, _ := fileInfo.Open(nil, nil, nil)
-		fileHandle := fh.(*FileHandle)
-		response := &fuse.ReadResponse{}
-		err := fileHandle.Read(nil, &fuse.ReadRequest{Size: size}, response)
-		if err != nil {
-			t.Errorf("Unexpected error reading file: %v", err)
+		fh, _, errno := fileInfo.Open(nil, 0)
+		if errno != 0 {
+			t.Fatalf("Could not open file: %v", errno)
 		}
+		fileHandle := fh.(*FileHandle)
+		buf := make([]byte, size)
+		res, errno := fileHandle.Read(nil, buf, 0)
+		if errno != 0 {
+			t.Errorf("Unexpected error reading file: %v", errno)
+			continue
+		}
+		data, _ := res.Bytes(buf)
 
-		if len(response.Data) != size {
-			t.Errorf("Expected data read to be %d bytes but was %d", size, len(response.Data))
+		// Reads that run past the end of the file return only what is left.
+		expected := size
+		if expected > len(testContent) {
+			expected = len(testContent)
+		}
+		if len(data) != expected {
+			t.Errorf("Expected data read to be %d bytes but was %d", expected, len(data))
 		}
 
 	}
 
+}
+
+// Verifies that file attributes come from the storage system.
+func TestFile_Attr(t *testing.T) {
+	metaDb, storageSys := getMockFixtures(t)
+	defer metaDb.Close()
+	file := &File{
+		fileInfo: metadata.FileInfo{Name: "someName", Path: "somePath"},
+		storage:  storageSys,
+	}
+	var out fuse.AttrOut
+	if errno := file.Getattr(nil, nil, &out); errno != 0 {
+		t.Fatalf("Could not get attributes: %v", errno)
+	}
+	if out.Attr.Size != uint64(len(testContent)) {
+		t.Errorf("Expected size %d but got %d", len(testContent), out.Attr.Size)
+	}
+	// Only permission bits are reported; the file type comes from the
+	// inode's stable attributes.
+	if out.Attr.Mode != 0o755 {
+		t.Errorf("Expected mode 0o755 but got %v", out.Attr.Mode)
+	}
+	// Inodes are attributed to the mounting user so that macFUSE's
+	// kernel-side permission checks allow them to manage the volume.
+	if out.Attr.Uid != uint32(os.Getuid()) || out.Attr.Gid != uint32(os.Getgid()) {
+		t.Errorf("Expected inode owner %d:%d but got %d:%d", os.Getuid(), os.Getgid(), out.Attr.Uid, out.Attr.Gid)
+	}
+}
+
+// Verifies that readlink returns the path of the underlying file.
+func TestFile_Readlink(t *testing.T) {
+	metaDb, storageSys := getMockFixtures(t)
+	defer metaDb.Close()
+	file := &File{
+		fileInfo: metadata.FileInfo{Name: "someName", Path: "somePath"},
+		storage:  storageSys,
+	}
+	target, errno := file.Readlink(nil)
+	if errno != 0 {
+		t.Fatalf("Could not read link: %v", errno)
+	}
+	if expected := filepath.Join("somePath", "someName"); string(target) != expected {
+		t.Errorf("Expected readlink to return %s but got %s", expected, string(target))
+	}
+}
+
+// Verifies that reads honor the requested offset.
+func TestFileHandle_ReadAt(t *testing.T) {
+	metaDb, storageSys := getMockFixtures(t)
+	defer metaDb.Close()
+	fileInfo := &File{
+		fileInfo: metadata.FileInfo{Name: "someName", Path: "somePath"},
+		storage:  storageSys,
+	}
+	fh, _, errno := fileInfo.Open(nil, 0)
+	if errno != 0 {
+		t.Fatalf("Could not open file: %v", errno)
+	}
+	fileHandle := fh.(*FileHandle)
+
+	buf := make([]byte, 5)
+	res, errno := fileHandle.Read(nil, buf, 5)
+	if errno != 0 {
+		t.Fatalf("Unexpected error reading file: %v", errno)
+	}
+	data, _ := res.Bytes(buf)
+	if string(data) != testContent[5:10] {
+		t.Errorf("Expected %q but got %q", testContent[5:10], string(data))
+	}
+
+	// Reading past the end of the file returns the remaining bytes without
+	// an error.
+	buf = make([]byte, 100)
+	offset := int64(len(testContent)) - 3
+	res, errno = fileHandle.Read(nil, buf, offset)
+	if errno != 0 {
+		t.Fatalf("Unexpected error reading file: %v", errno)
+	}
+	data, _ = res.Bytes(buf)
+	if string(data) != testContent[offset:] {
+		t.Errorf("Expected %q but got %q", testContent[offset:], string(data))
+	}
 }
 
 // Verifies hard-linking works within the filesystem
@@ -443,16 +561,17 @@ func TestDir_Link(t *testing.T) {
 	metaDb, storageSys := getMockFixtures(t)
 	defer metaDb.Close()
 	tags := createTags(metaDb, 3, 3)
-	file1, _ := db.CreateFileInPath(metaDb, "singleTagFile", "path1", []metadata.TagInfo{tags[0][0]})
+	file1, _ := db.EnsureFileInPath(metaDb, "singleTagFile", "path1", []metadata.TagInfo{tags[0][0]})
 	conditions := []struct {
 		path          []metadata.TagInfo
-		source        fs.Node
-		expectedError error
+		source        fs.InodeEmbedder
+		expectedError syscall.Errno
 	}{
-		{nil, &File{fileInfo: file1}, fuse.EPERM},
-		{nil, &Dir{path: tags[0]}, fuse.EPERM},
-		{[]metadata.TagInfo{tags[0][1]}, &Dir{path: tags[0]}, fuse.EPERM},
-		{[]metadata.TagInfo{tags[0][1]}, &File{fileInfo: file1}, nil},
+		{nil, &File{fileInfo: file1}, syscall.EPERM},
+		{nil, &Dir{path: tags[0]}, syscall.EPERM},
+		{[]metadata.TagInfo{tags[0][1]}, &Dir{path: tags[0]}, syscall.EPERM},
+		{[]metadata.TagInfo{tags[0][1]}, &dummyNode{}, syscall.EPERM},
+		{[]metadata.TagInfo{tags[0][1]}, &File{fileInfo: file1}, 0},
 	}
 	for _, condition := range conditions {
 		dir := &Dir{
@@ -461,11 +580,15 @@ func TestDir_Link(t *testing.T) {
 			path:          condition.path,
 			storageSystem: storageSys,
 		}
-		node, err := dir.Link(nil, &fuse.LinkRequest{}, condition.source)
-		if condition.expectedError != nil && condition.expectedError != err {
-			t.Errorf("Unexpected error during link %v", err)
-		} else if condition.expectedError == nil {
-			if condition.source != node {
+		returned, errno := dir.linkEntry(condition.source)
+		if condition.expectedError != 0 {
+			if errno != condition.expectedError {
+				t.Errorf("Unexpected error during link %v", errno)
+			}
+		} else {
+			if errno != 0 {
+				t.Errorf("Unexpected error during link %v", errno)
+			} else if returned != condition.source {
 				t.Error("Expected link to return the same node as source on success")
 			}
 		}
@@ -521,6 +644,13 @@ func TestConvertToAbsolutePath(t *testing.T) {
 			fmt.Sprintf("%cblerg", os.PathSeparator),
 			fileName,
 		},
+		{ // ".." beyond the root is clamped instead of panicking
+			threeTag,
+			strings.Repeat(fmt.Sprintf("..%c", os.PathSeparator), 8) +
+				fmt.Sprintf("blerg%c%s", os.PathSeparator, fileName),
+			fmt.Sprintf("%cblerg", os.PathSeparator),
+			fileName,
+		},
 	}
 	for _, condition := range conditions {
 		resultDir, resultFile := convertToAbsolutePath(condition.tags, condition.newPath, testMount)
@@ -569,10 +699,7 @@ func TestAppendIfNotFound(t *testing.T) {
 	}
 }
 
-func containsDir(entry fuse.Dirent, dirs []metadata.TagInfo) bool {
-	if dirs == nil {
-		return false
-	}
+func containsDir(entry fuse.DirEntry, dirs []metadata.TagInfo) bool {
 	for _, node := range dirs {
 		if node.Text == entry.Name {
 			return true
@@ -581,16 +708,18 @@ func containsDir(entry fuse.Dirent, dirs []metadata.TagInfo) bool {
 	return false
 }
 
-func containsFile(entry fuse.Dirent, files []metadata.FileInfo) bool {
-	if files == nil {
-		return false
-	}
+func containsFile(entry fuse.DirEntry, files []metadata.FileInfo) bool {
 	for _, node := range files {
 		if node.Name == entry.Name {
 			return true
 		}
 	}
 	return false
+}
+
+// dummyNode is a node type that is neither a File nor a Dir.
+type dummyNode struct {
+	fs.Inode
 }
 
 // creates tags tags and their associations
@@ -614,10 +743,8 @@ func createTags(database *sql.DB, levels int, tagsPerLevel int) [][]metadata.Tag
 
 func flatten(tags [][]metadata.TagInfo) []metadata.TagInfo {
 	var flattened []metadata.TagInfo
-	for i := 0; i < len(tags); i++ {
-		for j := 0; j < len(tags[i]); j++ {
-			flattened = append(flattened, tags[i][j])
-		}
+	for _, level := range tags {
+		flattened = append(flattened, level...)
 	}
 	return flattened
 }
@@ -626,7 +753,7 @@ func flatten(tags [][]metadata.TagInfo) []metadata.TagInfo {
 func getMockFixtures(t *testing.T) (*sql.DB, storage.FileStorage) {
 	database, err := db.Open("file::memory:?cache=shared")
 	if err != nil {
-		t.Errorf("Could not open database")
+		t.Fatalf("Could not open database: %v", err)
 	}
 	return database, MockFileStorage{}
 }
@@ -639,21 +766,19 @@ type MockFile struct {
 }
 
 func (MockFileStorage) Open(name string) (storage.File, error) {
-	if strings.Index(name, "ERROR") >= 0 {
+	if strings.Contains(name, "ERROR") {
 		return nil, errors.New("Generated error")
-	} else {
-		return MockFile{}, nil
 	}
+	return MockFile{}, nil
 }
 
 func (MockFileStorage) Stat(name string) (os.FileInfo, error) {
-	if strings.Index(name, "ERROR") >= 0 {
+	if strings.Contains(name, "ERROR") {
 		return nil, errors.New("Generated error")
-	} else {
-		return MockFile{
-			name: name,
-		}, nil
 	}
+	return MockFile{
+		name: name,
+	}, nil
 }
 
 func (f MockFile) Stat() (os.FileInfo, error) {
@@ -661,15 +786,27 @@ func (f MockFile) Stat() (os.FileInfo, error) {
 }
 
 func (MockFile) Close() error { return nil }
-func (MockFile) Read(p []byte) (n int, err error) {
-	for idx, _ := range p {
-		if idx >= len(testContent) {
-			return len(testContent), nil
-		}
-		p[idx] = testContent[idx]
 
+func (MockFile) Read(p []byte) (int, error) {
+	n := copy(p, testContent)
+	if n < len(p) {
+		return n, io.EOF
 	}
-	return len(p), nil
+	return n, nil
+}
+
+func (MockFile) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("negative offset")
+	}
+	if off >= int64(len(testContent)) {
+		return 0, io.EOF
+	}
+	n := copy(p, testContent[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
 }
 
 // FileInfo methods
@@ -682,11 +819,10 @@ func (f MockFile) Name() string {
 }
 
 func (f MockFile) Mode() os.FileMode {
-	if strings.Index(f.name, "DIR") >= 0 {
-		return os.ModeDir | 0755
-	} else {
-		return 0755
+	if strings.Contains(f.name, "DIR") {
+		return os.ModeDir | 0o755
 	}
+	return 0o755
 }
 
 func (MockFile) ModTime() time.Time {
@@ -694,11 +830,10 @@ func (MockFile) ModTime() time.Time {
 }
 
 func (f MockFile) IsDir() bool {
-	return strings.Index(f.name, "DIR") >= 0
+	return strings.Contains(f.name, "DIR")
 }
 
-func (f MockFile) Sys() interface{} {
-	return syscall.Stat_t{
-		Ctimespec: syscall.Timespec{0, 0},
-	}
+func (f MockFile) Sys() any {
+	// Not an OS file, so there is no platform-specific stat data.
+	return nil
 }

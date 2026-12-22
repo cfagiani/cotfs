@@ -1,3 +1,6 @@
+// Package storage abstracts the file storage system that backs cotfs, so
+// that the filesystem can be tested (and, eventually, extended) without
+// touching the local OS.
 package storage
 
 import (
@@ -5,25 +8,27 @@ import (
 	"os"
 )
 
-// Abstraction over the file storage system.
+// FileStorage is an abstraction over the file storage system.
 type FileStorage interface {
 	Open(name string) (File, error)
 	Stat(name string) (os.FileInfo, error)
 }
 
+// File is an open file in the storage system.
 type File interface {
 	io.Closer
 	io.Reader
-	//io.ReaderAt
-	//io.Seeker
+	// ReaderAt allows reads at explicit offsets, which FUSE read requests
+	// require.
+	io.ReaderAt
 	Stat() (os.FileInfo, error)
 }
 
-// LocalFileStorage implements the fileStorage interface using the local OS
+// LocalFileStorage implements FileStorage using the local OS filesystem.
 type LocalFileStorage struct{}
 
-// Opens a local file by delegating to the os.Open function
+// Open opens a local file by delegating to os.Open.
 func (LocalFileStorage) Open(name string) (File, error) { return os.Open(name) }
 
-// Stats a local file by delegating to the os.Stat function
+// Stat stats a local file by delegating to os.Stat.
 func (LocalFileStorage) Stat(name string) (os.FileInfo, error) { return os.Stat(name) }
